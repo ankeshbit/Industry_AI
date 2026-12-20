@@ -303,7 +303,7 @@ def get_validation_reports(
 @router.delete("/datasets/{id}", status_code=status.HTTP_200_OK)
 def delete_dataset_endpoint(
     id: str,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_dataset_write),
     db: Session = Depends(get_db)
 ):
     """

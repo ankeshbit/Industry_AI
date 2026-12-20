@@ -63,6 +63,15 @@ def list_jobs(
         Job.organisation_id == current_user.organisation_id
     ).order_by(Job.created_at.desc()).limit(50).all()
 
+    analysis_job_ids = [j.id for j in jobs if j.job_type == "RUN_ANALYSIS"]
+    result_by_job_id = {}
+    if analysis_job_ids:
+        result_rows = db.query(AnalysisResult.job_id, AnalysisResult.id).filter(
+            AnalysisResult.organisation_id == current_user.organisation_id,
+            AnalysisResult.job_id.in_(analysis_job_ids)
+        ).all()
+        result_by_job_id = {row[0]: row[1] for row in result_rows}
+
     return [
         {
             "id": j.id,
@@ -70,7 +79,14 @@ def list_jobs(
             "status": j.status,
             "progress_percent": j.progress_percent,
             "current_step": j.current_step,
-            "created_at": j.created_at.isoformat()
+            "attempt": j.attempt,
+            "claimed_by": j.claimed_by,
+            "heartbeat_at": j.heartbeat_at.isoformat() if j.heartbeat_at else None,
+            "error_code": j.error_code,
+            "user_message": j.user_message,
+            "analysis_result_id": result_by_job_id.get(j.id),
+            "created_at": j.created_at.isoformat(),
+            "finished_at": j.finished_at.isoformat() if j.finished_at else None,
         }
         for j in jobs
     ]

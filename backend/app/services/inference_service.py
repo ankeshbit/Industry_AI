@@ -91,6 +91,11 @@ def execute_analysis(
 
     df_raw = pd.read_csv(storage_abs_path)
     total_rows = len(df_raw)
+    if total_rows == 0:
+        raise HTTPException(
+            status_code=422,
+            detail={"error": {"code": "E_EMPTY_DATASET", "message": "Dataset contains 0 rows and cannot be analyzed."}}
+        )
 
     # 2. Load trained model bundle via registry-driven loader
     cfg = profile.configuration
@@ -100,6 +105,14 @@ def execute_analysis(
     tau = loaded_bundle.optimal_threshold
     expected_features = loaded_bundle.feature_names
     is_production_bundle = True
+
+    allowed_units_map = {
+        "air_temperature": {"K", "degC", "degF"},
+        "process_temperature": {"K", "degC", "degF"},
+        "rotational_speed": {"rpm", "rad_s", "Hz"},
+        "torque": {"Nm", "lbf_ft"},
+        "tool_wear": {"min", "h"},
+    }
 
     # 3. Extract and convert canonical features
     input_df = pd.DataFrame()
@@ -113,12 +126,26 @@ def execute_analysis(
                     detail={"error": {"code": "E_MISSING_COLUMN", "message": f"Mapped column '{col_name}' missing from uploaded dataset."}}
                 )
             if canon_name == "product_type":
-                # Normalise L/M/H so e.g. "l " or "m" is not silently one-hot encoded as unknown
-                input_df[model_col_name] = df_raw[col_name].astype(str).str.strip().str.upper()
+                # Preserve nulls as NaN so E_MISSING_VALUES catches them instead of masking NaN -> "NAN"
+                raw_type = df_raw[col_name]
+                input_df[model_col_name] = raw_type.where(
+                    raw_type.isna(), raw_type.astype(str).str.strip().str.upper()
+                )
             else:
-                unit_declared = spec.get("unit", "K" if "temperature" in canon_name else "rpm" if "speed" in canon_name else "Nm" if "torque" in canon_name else "min")
                 canon_unit = "K" if "temperature" in canon_name else "rpm" if "speed" in canon_name else "Nm" if "torque" in canon_name else "min"
-                input_df[model_col_name] = convert_to_canonical(df_raw[col_name], unit_declared, canon_unit)
+                unit_declared = spec.get("unit", canon_unit)
+                if unit_declared not in allowed_units_map.get(canon_name, {canon_unit}):
+                    raise HTTPException(
+                        status_code=422,
+                        detail={"error": {"code": "INVALID_UNIT", "message": f"Unsupported unit '{unit_declared}' declared for feature '{canon_name}'."}}
+                    )
+                try:
+                    input_df[model_col_name] = convert_to_canonical(df_raw[col_name], unit_declared, canon_unit)
+                except (ValueError, TypeError) as exc:
+                    raise HTTPException(
+                        status_code=422,
+                        detail={"error": {"code": "E_NON_NUMERIC_VALUE", "message": f"Feature '{canon_name}' column '{col_name}' contains non-numeric values: {exc}"}}
+                    )
 
     # 4. Strictly enforce feature names and column ordering as expected by trained model bundle
     missing_model_cols = set(expected_features) - set(input_df.columns)

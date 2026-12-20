@@ -36,6 +36,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   onOpenHowItWorks,
 }) => {
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [machines, setMachines] = useState<Machine[]>([]);
   const [allDatasets, setAllDatasets] = useState<Array<DatasetItem & { machine_name?: string }>>([]);
   const [recentAnalyses, setRecentAnalyses] = useState<AnalysisResult[]>([]);
@@ -43,25 +44,29 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
   const fetchOverviewData = async () => {
     setLoading(true);
+    setLoadError(null);
     try {
       const machList = await api.machines.list();
       setMachines(machList);
 
       const datasetsAccum: Array<DatasetItem & { machine_name?: string }> = [];
       const analysesAccum: AnalysisResult[] = [];
+      let partialFailure: string | null = null;
 
       for (const m of machList) {
-        try {
-          const mDatasets = await api.datasets.listForMachine(m.id);
-          mDatasets.forEach((ds) => datasetsAccum.push({ ...ds, machine_name: m.name }));
-        } catch {
-          // ignore
+        const [dsRes, anRes] = await Promise.allSettled([
+          api.datasets.listForMachine(m.id),
+          api.analyses.getMachineAnalyses(m.id),
+        ]);
+        if (dsRes.status === 'fulfilled') {
+          dsRes.value.forEach((ds) => datasetsAccum.push({ ...ds, machine_name: m.name }));
+        } else {
+          partialFailure = dsRes.reason?.message || 'Unable to load some machine datasets.';
         }
-        try {
-          const mAnalyses = await api.analyses.getMachineAnalyses(m.id);
-          analysesAccum.push(...mAnalyses);
-        } catch {
-          // ignore
+        if (anRes.status === 'fulfilled') {
+          analysesAccum.push(...anRes.value);
+        } else if (!partialFailure) {
+          partialFailure = anRes.reason?.message || 'Unable to load some machine analyses.';
         }
       }
 
@@ -70,8 +75,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
       );
       setRecentAnalyses(analysesAccum);
-    } catch (err) {
+      if (partialFailure) {
+        setLoadError(partialFailure);
+      }
+    } catch (err: any) {
       console.error('Failed to load overview data:', err);
+      setLoadError(err?.message || 'Unable to load workspace data from the backend server.');
     } finally {
       setLoading(false);
     }
@@ -105,6 +114,24 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   return (
     <div className="space-y-6 max-w-6xl mx-auto">
       {/* 1. Welcome & Primary Action Header */}
+      {loadError && (
+        <div
+          role="alert"
+          className="bg-rose-50 border border-rose-200 rounded-xl px-4 py-3 flex items-center justify-between gap-3 text-xs text-rose-800"
+        >
+          <div className="flex items-center gap-2 font-medium">
+            <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+            <span>{loadError}</span>
+          </div>
+          <button
+            onClick={fetchOverviewData}
+            className="px-3 py-1.5 rounded-lg bg-white border border-rose-200 hover:bg-rose-100 text-rose-800 font-semibold shrink-0"
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
       <div className="bg-white border border-slate-200/90 rounded-2xl p-6 sm:p-8 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-6">
         <div className="space-y-2">
           <div className="flex items-center gap-2 text-xs font-semibold text-sky-700">

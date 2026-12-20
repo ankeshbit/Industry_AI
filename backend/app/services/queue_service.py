@@ -190,60 +190,62 @@ def enqueue_job(
 
 def requeue_stale_jobs(db: Session, stale_timeout_seconds: Optional[int] = None) -> int:
     """
-    Finds running jobs whose heartbeat has timed out and safely recovers them (PRD §8.5, AC-JOB-2).
+    Finds running jobs whose heartbeat has timed out (or is missing past cutoff) and safely recovers them (PRD §8.5, AC-JOB-2).
     Uses atomic CAS so stale sweepers do not race with active workers or other sweepers.
     Fails jobs that have exhausted their max_attempts.
     """
     if stale_timeout_seconds is None:
         stale_timeout_seconds = settings.JOB_STALE_TIMEOUT_SECONDS
 
-    cutoff = datetime.utcnow() - timedelta(seconds=stale_timeout_seconds)
     now = datetime.utcnow()
+    cutoff = now - timedelta(seconds=stale_timeout_seconds)
 
-    # Query stale jobs
     stale_jobs = db.query(Job).filter(
         Job.status == "RUNNING",
-        Job.heartbeat_at <= cutoff
+        or_(
+            Job.heartbeat_at <= cutoff,
+            and_(
+                Job.heartbeat_at.is_(None),
+                or_(Job.started_at <= cutoff, Job.started_at.is_(None)),
+            ),
+        ),
     ).all()
 
     count = 0
     for job in stale_jobs:
+        hb_match = Job.heartbeat_at.is_(None) if job.heartbeat_at is None else (Job.heartbeat_at <= cutoff)
+        base_filter = (
+            Job.id == job.id,
+            Job.status == "RUNNING",
+            Job.claimed_by == job.claimed_by,
+            Job.attempt == job.attempt,
+            hb_match,
+        )
         if job.attempt < job.max_attempts:
-            # Requeue with backoff / immediate retry
-            recovered = db.query(Job).filter(
-                Job.id == job.id,
-                Job.status == "RUNNING",
-                Job.claimed_by == job.claimed_by,
-                Job.attempt == job.attempt,
-                Job.heartbeat_at <= cutoff
-            ).update(
+            recovered = db.query(Job).filter(*base_filter).update(
                 {
                     "status": "QUEUED",
                     "claimed_by": None,
                     "current_step": "REQUEUED_STALE_HEARTBEAT",
-                    "run_after": now
+                    "run_after": now,
                 },
-                synchronize_session=False
+                synchronize_session=False,
             )
             if recovered == 1:
                 count += 1
-                logger.info(f"Requeued stale job {job.id} (worker {job.claimed_by} heartbeat expired > {stale_timeout_seconds}s)")
+                logger.info(
+                    f"Requeued stale job {job.id} (worker {job.claimed_by} heartbeat expired > {stale_timeout_seconds}s)"
+                )
         else:
-            # Exhausted attempts
-            recovered = db.query(Job).filter(
-                Job.id == job.id,
-                Job.status == "RUNNING",
-                Job.claimed_by == job.claimed_by,
-                Job.attempt == job.attempt,
-                Job.heartbeat_at <= cutoff
-            ).update(
+            recovered = db.query(Job).filter(*base_filter).update(
                 {
                     "status": "FAILED",
+                    "claimed_by": None,
                     "error_code": "HEARTBEAT_TIMEOUT",
                     "user_message": f"Job heartbeat timed out after {stale_timeout_seconds}s and reached maximum attempts.",
-                    "finished_at": now
+                    "finished_at": now,
                 },
-                synchronize_session=False
+                synchronize_session=False,
             )
             if recovered == 1:
                 count += 1
@@ -255,13 +257,25 @@ def requeue_stale_jobs(db: Session, stale_timeout_seconds: Optional[int] = None)
 
 
 def update_job_heartbeat(db: Session, job: Job, progress: Optional[int] = None, step: Optional[str] = None) -> None:
-    """Updates job heartbeat timestamp and optional progress (PRD §8.5 line 1104, AC-JOB-4)."""
-    job.heartbeat_at = datetime.utcnow()
+    """Updates job heartbeat timestamp and optional progress with ownership fencing (PRD §8.5 line 1104, AC-JOB-4)."""
+    now = datetime.utcnow()
+    fields: Dict[str, Any] = {"heartbeat_at": now}
     if progress is not None:
-        job.progress_percent = progress
+        fields["progress_percent"] = progress
     if step is not None:
-        job.current_step = step
+        fields["current_step"] = step
+
+    updated = db.query(Job).filter(
+        Job.id == job.id,
+        Job.status == "RUNNING",
+        Job.claimed_by == job.claimed_by,
+        Job.attempt == job.attempt,
+    ).update(fields, synchronize_session=False)
+    if updated != 1:
+        db.rollback()
+        raise JobOwnershipLostError(f"Job {job.id} ownership lost before heartbeat update.")
     db.commit()
+    db.refresh(job)
 
 
 def claim_next_job(db: Session, worker_id: str) -> Optional[Job]:
@@ -273,19 +287,21 @@ def claim_next_job(db: Session, worker_id: str) -> Optional[Job]:
     now = datetime.utcnow()
 
     # 1. Promote matured RETRY_WAIT jobs to QUEUED
-    db.query(Job).filter(
+    promoted = db.query(Job).filter(
         Job.status == "RETRY_WAIT",
         Job.run_after <= now
     ).update(
-        {"status": "QUEUED", "current_step": "RETRY_READY"},
+        {"status": "QUEUED", "claimed_by": None, "current_step": "RETRY_READY"},
         synchronize_session=False
     )
-    db.commit()
+    if promoted > 0:
+        db.commit()
 
     # 2. Recover stale jobs whose worker died / timed out
     requeue_stale_jobs(db)
 
-    # 3. Find candidate job using dialect-appropriate locking
+    # 3. Find candidate job using dialect-appropriate locking (use fresh timestamp so just-requeued jobs qualify immediately)
+    now = datetime.utcnow()
     is_postgres = False
     try:
         bind = db.get_bind()
@@ -304,6 +320,8 @@ def claim_next_job(db: Session, worker_id: str) -> Optional[Job]:
         job = query.first()
 
     if not job:
+        # Release read snapshot so idle poll loops never sit "idle in transaction"
+        db.rollback()
         return None
 
     # Atomic compare-and-set: update only matches while the row is still QUEUED
@@ -318,6 +336,9 @@ def claim_next_job(db: Session, worker_id: str) -> Optional[Job]:
             "heartbeat_at": now,
             "attempt": Job.attempt + 1,
             "current_step": "CLAIMED",
+            "error_code": None,
+            "user_message": None,
+            "finished_at": None,
         },
         synchronize_session=False,
     )
@@ -351,6 +372,7 @@ def claim_job_by_id(db: Session, job_id: str, worker_id: str) -> Optional[Job]:
         job = query.first()
 
     if not job:
+        db.rollback()
         return None
 
     claimed = db.query(Job).filter(
@@ -364,6 +386,9 @@ def claim_job_by_id(db: Session, job_id: str, worker_id: str) -> Optional[Job]:
             "heartbeat_at": now,
             "attempt": Job.attempt + 1,
             "current_step": "CLAIMED",
+            "error_code": None,
+            "user_message": None,
+            "finished_at": None,
         },
         synchronize_session=False,
     )
@@ -380,8 +405,10 @@ def execute_job_synchronous(db: Session, job: Job, worker_id: Optional[str] = No
     Executes a claimed job, updating status, progress, heartbeat, and handling retries (AC-JOB-1..5).
     Enforces atomic transaction consistency: AnalysisResult and Job(status=SUCCEEDED) are committed together.
     """
+    fenced_worker = worker_id if worker_id is not None else job.claimed_by
     current_worker = worker_id or job.claimed_by or "worker-default"
     current_attempt = job.attempt
+    worker_match_expr = Job.claimed_by.is_(None) if fenced_worker is None else (Job.claimed_by == fenced_worker)
 
     # Enforce atomic claim requirement: Cannot execute a job that isn't RUNNING
     if job.status != "RUNNING":
@@ -421,14 +448,16 @@ def execute_job_synchronous(db: Session, job: Job, worker_id: Optional[str] = No
             completed = db.query(Job).filter(
                 Job.id == job.id,
                 Job.status == "RUNNING",
-                Job.claimed_by == current_worker,
+                worker_match_expr,
                 Job.attempt == current_attempt
             ).update(
                 {
                     "status": "SUCCEEDED",
                     "progress_percent": 100,
                     "current_step": "VALIDATED",
-                    "finished_at": now
+                    "error_code": None,
+                    "user_message": None,
+                    "finished_at": now,
                 },
                 synchronize_session=False
             )
@@ -453,14 +482,16 @@ def execute_job_synchronous(db: Session, job: Job, worker_id: Optional[str] = No
             completed = db.query(Job).filter(
                 Job.id == job.id,
                 Job.status == "RUNNING",
-                Job.claimed_by == current_worker,
+                worker_match_expr,
                 Job.attempt == current_attempt
             ).update(
                 {
                     "status": "SUCCEEDED",
                     "progress_percent": 100,
                     "current_step": "COMPLETED",
-                    "finished_at": now
+                    "error_code": None,
+                    "user_message": None,
+                    "finished_at": now,
                 },
                 synchronize_session=False
             )
@@ -473,12 +504,27 @@ def execute_job_synchronous(db: Session, job: Job, worker_id: Optional[str] = No
             db.refresh(result)
 
         else:
-            # Unsupported job type is a permanent failure
-            job.status = "FAILED"
-            job.error_code = "UNKNOWN_JOB_TYPE"
-            job.user_message = f"Job type '{job.job_type}' is not supported."
-            job.finished_at = datetime.utcnow()
-            db.commit()
+            # Unsupported job type is a permanent failure (fenced CAS)
+            now = datetime.utcnow()
+            updated = db.query(Job).filter(
+                Job.id == job.id,
+                Job.status == "RUNNING",
+                worker_match_expr,
+                Job.attempt == current_attempt,
+            ).update(
+                {
+                    "status": "FAILED",
+                    "error_code": "UNKNOWN_JOB_TYPE",
+                    "user_message": f"Job type '{job.job_type}' is not supported.",
+                    "finished_at": now,
+                },
+                synchronize_session=False,
+            )
+            if updated == 1:
+                db.commit()
+                db.refresh(job)
+            else:
+                db.rollback()
 
     except JobOwnershipLostError as jole:
         logger.warning(f"Aborting execution: {jole}")
@@ -489,6 +535,7 @@ def execute_job_synchronous(db: Session, job: Job, worker_id: Optional[str] = No
         db.rollback()
         logger.error(f"Execution error on job {job.id}: {e}", exc_info=True)
 
+        now = datetime.utcnow()
         # Distinguish permanent client/data errors from transient errors
         if is_permanent_error(e):
             err_code = "EXECUTION_ERROR"
@@ -499,29 +546,70 @@ def execute_job_synchronous(db: Session, job: Job, worker_id: Optional[str] = No
                     err_msg = e.detail.get("error", {}).get("message", str(e.detail))
                 else:
                     err_msg = str(e.detail)
-            
-            job.status = "FAILED"
-            job.error_code = err_code
-            job.user_message = err_msg
-            job.finished_at = datetime.utcnow()
-            db.commit()
 
-        else:
+            failure_fields: Dict[str, Any] = {
+                "status": "FAILED",
+                "error_code": err_code,
+                "user_message": err_msg,
+                "finished_at": now,
+            }
+        elif current_attempt < job.max_attempts:
             # Bounded retry backoff for transient errors (10s, 60s, 300s)
-            if job.attempt < job.max_attempts:
-                backoffs = [10, 60, 300]
-                backoff_sec = backoffs[min(job.attempt - 1, len(backoffs) - 1)]
-                job.status = "RETRY_WAIT"
-                job.run_after = datetime.utcnow() + timedelta(seconds=backoff_sec)
-                job.error_code = "TRANSIENT_ERROR"
-                job.user_message = f"Attempt {job.attempt} failed: {str(e)}. Retrying after {backoff_sec}s."
-                db.commit()
-            else:
-                job.status = "FAILED"
-                job.error_code = "EXECUTION_ERROR"
-                job.user_message = f"Job failed after {job.attempt} attempts. Last error: {str(e)}"
-                job.finished_at = datetime.utcnow()
-                db.commit()
+            backoffs = [10, 60, 300]
+            backoff_sec = backoffs[min(current_attempt - 1, len(backoffs) - 1)]
+            failure_fields = {
+                "status": "RETRY_WAIT",
+                "claimed_by": None,
+                "current_step": "RETRY_WAIT",
+                "run_after": now + timedelta(seconds=backoff_sec),
+                "error_code": "TRANSIENT_ERROR",
+                "user_message": f"Attempt {current_attempt} failed: {str(e)}. Retrying after {backoff_sec}s.",
+            }
+        else:
+            failure_fields = {
+                "status": "FAILED",
+                "error_code": "EXECUTION_ERROR",
+                "user_message": f"Job failed after {current_attempt} attempts. Last error: {str(e)}",
+                "finished_at": now,
+            }
+
+        def _apply_fenced_failure(target_session: Session) -> bool:
+            updated_rows = target_session.query(Job).filter(
+                Job.id == job.id,
+                Job.status == "RUNNING",
+                worker_match_expr,
+                Job.attempt == current_attempt,
+            ).update(failure_fields, synchronize_session=False)
+            if updated_rows != 1:
+                target_session.rollback()
+                logger.warning(
+                    f"Skipping failure state write for job {job.id}: ownership changed from "
+                    f"worker={current_worker}, attempt={current_attempt}."
+                )
+                return False
+            target_session.commit()
+            return True
+
+        try:
+            if _apply_fenced_failure(db):
+                db.refresh(job)
+        except Exception as persist_err:
+            logger.error(f"Primary session failed persisting job {job.id} error state ({persist_err}); retrying with fresh session.")
+            db.rollback()
+            fallback_factory = session_factory or SessionLocal
+            fallback_db = fallback_factory()
+            try:
+                if _apply_fenced_failure(fallback_db):
+                    db.expire_all()
+                    refreshed = fallback_db.query(Job).filter(Job.id == job.id).first()
+                    if refreshed:
+                        for k, v in failure_fields.items():
+                            setattr(job, k, getattr(refreshed, k))
+            except Exception as fb_err:
+                logger.error(f"Fallback session also failed persisting job {job.id} state: {fb_err}", exc_info=True)
+                fallback_db.rollback()
+            finally:
+                fallback_db.close()
 
     finally:
         monitor.stop()

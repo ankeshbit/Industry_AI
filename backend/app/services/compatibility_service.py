@@ -380,7 +380,11 @@ def evaluate_compatibility(
         inputs_hash=inputs_hash
     )
     db.add(check)
-    db.commit()
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
     db.refresh(check)
     return check
 

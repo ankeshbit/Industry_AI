@@ -27,6 +27,40 @@ try:
 except ImportError:
     pass
 
+
+def normalize_database_url(raw_url: str) -> str:
+    """Normalizes postgres:// and postgresql:// URLs to use the psycopg2 driver."""
+    url = (raw_url or "").strip()
+    if not url:
+        return ""
+    if url.startswith("postgres://"):
+        return url.replace("postgres://", "postgresql+psycopg2://", 1)
+    if url.startswith("postgresql://") and not url.startswith("postgresql+"):
+        return url.replace("postgresql://", "postgresql+psycopg2://", 1)
+    return url
+
+
+def resolve_database_url(raw_url: Optional[str] = None, *, allow_empty: bool = False) -> str:
+    """
+    Resolves and normalizes DATABASE_URL without falling back to SQLite or in-memory databases.
+    Raises RuntimeError when missing/blank (unless allow_empty=True) or when :memory: is used.
+    """
+    raw = raw_url if raw_url is not None else os.getenv("DATABASE_URL", "")
+    normalized = normalize_database_url(raw)
+    if not normalized:
+        if allow_empty:
+            return ""
+        raise RuntimeError(
+            "CRITICAL CONFIGURATION ERROR: DATABASE_URL is not configured. "
+            "Configure PostgreSQL via DATABASE_URL (silent SQLite and in-memory fallbacks are disabled)."
+        )
+    if ":memory:" in normalized.lower():
+        raise RuntimeError(
+            "CRITICAL CONFIGURATION ERROR: In-memory databases are not permitted. "
+            "Configure a persistent PostgreSQL database via DATABASE_URL."
+        )
+    return normalized
+
 def parse_cors_origins(
     raw_cors: str = "",
     app_env: str = "development",
@@ -170,13 +204,8 @@ class Settings:
         return bool(self.SUPABASE_URL and (self.SUPABASE_JWT_SECRET or self.SUPABASE_ANON_KEY))
     
     # Database (PRD v1.2 §12)
-    # Supports PostgreSQL / Neon PostgreSQL with connection pooling and SSL, or SQLite fallback
-    _raw_db_url: str = os.getenv("DATABASE_URL", "sqlite:///./industria_ai.db")
-    if _raw_db_url.startswith("postgres://"):
-        _raw_db_url = _raw_db_url.replace("postgres://", "postgresql+psycopg2://", 1)
-    elif _raw_db_url.startswith("postgresql://") and not _raw_db_url.startswith("postgresql+"):
-        _raw_db_url = _raw_db_url.replace("postgresql://", "postgresql+psycopg2://", 1)
-    DATABASE_URL: str = _raw_db_url
+    # PostgreSQL primary database (no silent SQLite fallback)
+    DATABASE_URL: str = resolve_database_url(os.getenv("DATABASE_URL", ""), allow_empty=True)
     
     # Job Queue & Execution Settings (PRD v1.2 §8.5)
     JOB_EXECUTION_MODE: str = os.getenv("JOB_EXECUTION_MODE", "inline").lower()  # "inline" or "async"
@@ -201,6 +230,9 @@ class Settings:
     MAX_CSV_COLUMNS: int = int(os.getenv("MAX_CSV_COLUMNS", "200"))
 
     def __init__(self) -> None:
+        self.APP_ENV = os.getenv("APP_ENV", "development").lower()
+        self.SECRET_KEY = os.getenv("SECRET_KEY", _DEFAULT_SECRET_KEY)
+        self.DATABASE_URL = resolve_database_url(os.getenv("DATABASE_URL", ""), allow_empty=True)
         self.STORAGE_DIR = resolve_storage_dir(
             os.getenv("STORAGE_DIR", ""),
             base_dir=self.BASE_DIR,
@@ -253,6 +285,16 @@ class Settings:
                 )
 
             # 2. Database validation
+            if not self.DATABASE_URL:
+                raise RuntimeError(
+                    "CRITICAL CONFIGURATION ERROR: DATABASE_URL must be configured in production. "
+                    "Configure a resilient PostgreSQL instance with SSL enabled via DATABASE_URL."
+                )
+            if ":memory:" in self.DATABASE_URL.lower():
+                raise RuntimeError(
+                    "CRITICAL CONFIGURATION ERROR: In-memory databases are not permitted. "
+                    "Configure a resilient PostgreSQL instance with SSL enabled via DATABASE_URL."
+                )
             if "sqlite" in self.DATABASE_URL.lower():
                 raise RuntimeError(
                     "CRITICAL CONFIGURATION ERROR: SQLite database is not permitted in production. "
@@ -278,6 +320,18 @@ class Settings:
                         "CRITICAL SECURITY CONFIGURATION ERROR: Supabase authentication enabled in production but missing "
                         "SUPABASE_JWT_SECRET."
                     )
+        else:
+            if ":memory:" in (self.DATABASE_URL or "").lower():
+                raise RuntimeError(
+                    "CRITICAL CONFIGURATION ERROR: In-memory databases are not permitted. "
+                    "Configure a persistent database via DATABASE_URL."
+                )
+            if not (self.DATABASE_URL or "").strip() and self.APP_ENV != "testing":
+                raise RuntimeError(
+                    "CRITICAL CONFIGURATION ERROR: DATABASE_URL must be configured. "
+                    "Set DATABASE_URL to your PostgreSQL connection string "
+                    "(silent SQLite and in-memory database fallbacks are disabled)."
+                )
 
 settings = Settings()
 

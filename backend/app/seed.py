@@ -4,10 +4,13 @@ Seeds machine categories, pipeline profiles, model artifacts, and evaluation bas
 """
 
 import json
+import logging
 from sqlalchemy.orm import Session
 from backend.app.models.machine import MachineCategory
 from backend.app.models.compatibility import PipelineProfile
 from backend.app.models.model import ModelVersion, ModelEvaluation
+
+logger = logging.getLogger("backend.seed")
 
 AI4I_REFERENCE_RANGES = {
     "air_temperature": {
@@ -160,6 +163,16 @@ def _sync_evaluations(db: Session, model_obj: ModelVersion, evals: list) -> None
 
 def seed_database(db: Session) -> None:
     """Idempotently seed the global tables with platform profiles and categories."""
+    try:
+        _seed_database_impl(db)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+
+def _seed_database_impl(db: Session) -> None:
+    """Internal transactional seed body executed by seed_database()."""
     # 1. Machine Categories (PRD v1.2 §8.2.2)
     categories = [
         MachineCategory(
@@ -297,4 +310,28 @@ def seed_database(db: Session) -> None:
             model_obj.model_card_uri = m["model_card_uri"]
             db.flush()
         _sync_evaluations(db, model_obj, evals)
-    db.commit()
+
+
+def run_seed_cli() -> None:
+    """CLI entrypoint (`python -m backend.app.seed`) to verify schema readiness and seed data."""
+    from backend.app.config import settings
+    from backend.app.database import SessionLocal, check_database_connection, engine
+    from backend.app.migrations import verify_database_schema
+
+    settings.validate_configuration()
+    try:
+        check_database_connection(engine)
+        verify_database_schema(engine)
+        db = SessionLocal()
+        try:
+            seed_database(db)
+        finally:
+            db.close()
+        logger.info("Database seeding completed successfully.")
+    finally:
+        engine.dispose()
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+    run_seed_cli()

@@ -23,42 +23,52 @@ export const ReportsView: React.FC = () => {
   const [machines, setMachines] = useState<Machine[]>([]);
   const [realReports, setRealReports] = useState<Array<AnalysisResult & { machine_name?: string; asset_tag?: string }>>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   // Active View Report Modal State
   const [activeReport, setActiveReport] = useState<any | null>(null);
 
-  useEffect(() => {
-    async function loadReports() {
-      setLoading(true);
-      try {
-        const machs = await api.machines.list();
-        setMachines(machs);
+  const loadReports = async () => {
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const machs = await api.machines.list();
+      setMachines(machs);
 
-        const reportsAccum: Array<AnalysisResult & { machine_name?: string; asset_tag?: string }> = [];
-        for (const m of machs) {
-          try {
-            const mAnalyses = await api.analyses.getMachineAnalyses(m.id);
-            mAnalyses.forEach((a) => {
-              reportsAccum.push({
-                ...a,
-                machine_name: m.name,
-                asset_tag: m.asset_tag,
-              });
+      const reportsAccum: Array<AnalysisResult & { machine_name?: string; asset_tag?: string }> = [];
+      let partialError: string | null = null;
+      for (const m of machs) {
+        try {
+          const mAnalyses = await api.analyses.getMachineAnalyses(m.id);
+          mAnalyses.forEach((a) => {
+            reportsAccum.push({
+              ...a,
+              machine_name: m.name,
+              asset_tag: m.asset_tag,
             });
-          } catch {
-            // ignore
+          });
+        } catch (err: any) {
+          if (!partialError) {
+            partialError = err?.message || 'Unable to load reports for one or more machines.';
           }
         }
-        reportsAccum.sort(
-          (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
-        );
-        setRealReports(reportsAccum);
-      } catch (err) {
-        console.error('Failed to load reports:', err);
-      } finally {
-        setLoading(false);
       }
+      reportsAccum.sort(
+        (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+      );
+      setRealReports(reportsAccum);
+      if (partialError) {
+        setLoadError(partialError);
+      }
+    } catch (err: any) {
+      console.error('Failed to load reports:', err);
+      setLoadError(err?.message || 'Unable to load analysis reports from the backend server.');
+    } finally {
+      setLoading(false);
     }
+  };
+
+  useEffect(() => {
     loadReports();
   }, []);
 
@@ -170,6 +180,24 @@ export const ReportsView: React.FC = () => {
       </div>
 
       {/* 2. TAB 1: Real Analysis Reports Library */}
+      {loadError && (
+        <div
+          role="alert"
+          className="bg-rose-50 border border-rose-200 rounded-xl px-4 py-3 flex items-center justify-between gap-3 text-xs text-rose-800"
+        >
+          <div className="flex items-center gap-2 font-medium">
+            <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+            <span>{loadError}</span>
+          </div>
+          <button
+            onClick={loadReports}
+            className="px-3 py-1.5 rounded-lg bg-white border border-rose-200 hover:bg-rose-100 text-rose-800 font-semibold shrink-0"
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
       {tab === 'analyses' && (
         <div className="bg-white border border-slate-200/90 rounded-2xl shadow-xs overflow-hidden">
           {loading ? (

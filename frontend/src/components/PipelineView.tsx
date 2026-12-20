@@ -32,17 +32,32 @@ export const PipelineView: React.FC<PipelineViewProps> = ({ onNavigateToPredicti
   const [models, setModels] = useState<ModelInfo[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   const loadPipelineData = async () => {
+    setLoadError(null);
     try {
-      const [jobsData, modelsData] = await Promise.all([
-        api.jobs.list().catch(() => [] as Job[]),
-        api.models.list().catch(() => [] as ModelInfo[]),
+      const [jobsRes, modelsRes] = await Promise.allSettled([
+        api.jobs.list(),
+        api.models.list(),
       ]);
-      setJobs(jobsData);
-      setModels(modelsData);
-    } catch (err) {
+      const errors: string[] = [];
+      if (jobsRes.status === 'fulfilled') {
+        setJobs(jobsRes.value);
+      } else {
+        errors.push(jobsRes.reason?.message || 'Unable to load background jobs.');
+      }
+      if (modelsRes.status === 'fulfilled') {
+        setModels(modelsRes.value);
+      } else {
+        errors.push(modelsRes.reason?.message || 'Unable to load registered models.');
+      }
+      if (errors.length > 0) {
+        setLoadError(errors.join(' '));
+      }
+    } catch (err: any) {
       console.error('Failed to load pipeline data:', err);
+      setLoadError(err?.message || 'Unable to load pipeline telemetry from backend.');
     } finally {
       setLoading(false);
       setRefreshing(false);
@@ -51,9 +66,17 @@ export const PipelineView: React.FC<PipelineViewProps> = ({ onNavigateToPredicti
 
   useEffect(() => {
     loadPipelineData();
-    // Poll jobs every 5 seconds if there are active jobs
+    // Poll jobs every 5 seconds
     const interval = setInterval(() => {
-      api.jobs.list().then((res) => setJobs(res)).catch(() => {});
+      api.jobs
+        .list()
+        .then((res) => {
+          setJobs(res);
+          setLoadError(null);
+        })
+        .catch((err: any) => {
+          setLoadError(err?.message || 'Unable to refresh job queue from backend.');
+        });
     }, 5000);
     return () => clearInterval(interval);
   }, []);
@@ -63,7 +86,7 @@ export const PipelineView: React.FC<PipelineViewProps> = ({ onNavigateToPredicti
     loadPipelineData();
   };
 
-  const activeJob = jobs.find((j) => j.status === 'RUNNING' || j.status === 'QUEUED');
+  const activeJob = jobs.find((j) => j.status === 'RUNNING' || j.status === 'QUEUED' || j.status === 'RETRY_WAIT');
 
   // Authoritative pipeline execution stages defined in backend analysis service
   const PIPELINE_STAGES = [
@@ -108,6 +131,24 @@ export const PipelineView: React.FC<PipelineViewProps> = ({ onNavigateToPredicti
   return (
     <div className="space-y-6 max-w-7xl mx-auto">
       {/* Header */}
+      {loadError && (
+        <div
+          role="alert"
+          className="bg-rose-50 border border-rose-200 rounded-xl px-4 py-3 flex items-center justify-between gap-3 text-xs text-rose-800"
+        >
+          <div className="flex items-center gap-2 font-medium">
+            <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+            <span>{loadError}</span>
+          </div>
+          <button
+            onClick={handleRefresh}
+            className="px-3 py-1.5 rounded-lg bg-white border border-rose-200 hover:bg-rose-100 text-rose-800 font-semibold shrink-0"
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
       <div className="flex flex-wrap items-center justify-between gap-4 pb-1 border-b border-slate-200">
         <div className="flex items-center gap-3">
           <img src="/logo.png" alt="Industry AI Logo" className="w-9 h-9 object-contain shrink-0" />
@@ -284,8 +325,8 @@ export const PipelineView: React.FC<PipelineViewProps> = ({ onNavigateToPredicti
               ) : (
                 jobs.map((j) => {
                   const isDone = j.status === 'SUCCEEDED';
-                  const isFail = j.status === 'FAILED';
-                  const isRun = j.status === 'RUNNING' || j.status === 'QUEUED';
+                  const isFail = j.status === 'FAILED' || j.status === 'CANCELLED';
+                  const isRun = j.status === 'RUNNING' || j.status === 'QUEUED' || j.status === 'RETRY_WAIT';
 
                   return (
                     <tr key={j.id} className="hover:bg-slate-50/80 transition-colors">
@@ -323,8 +364,12 @@ export const PipelineView: React.FC<PipelineViewProps> = ({ onNavigateToPredicti
                           </span>
                         </div>
                       </td>
-                      <td className="px-5 py-3 text-slate-600 truncate max-w-xs">
-                        {j.current_step || 'Finished'}
+                      <td className="px-5 py-3 text-slate-600 truncate max-w-xs" title={j.user_message || j.current_step || ''}>
+                        {isFail && j.user_message
+                          ? j.user_message
+                          : j.status === 'RETRY_WAIT' && j.user_message
+                          ? j.user_message
+                          : j.current_step || 'Finished'}
                       </td>
                       <td className="px-5 py-3 text-right text-slate-400 font-mono text-[11px]">
                         {new Date(j.created_at).toLocaleTimeString()}

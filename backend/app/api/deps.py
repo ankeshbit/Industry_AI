@@ -33,7 +33,7 @@ def _verify_supabase_token(token: str) -> Optional[Dict[str, Any]]:
                 token,
                 settings.SUPABASE_JWT_SECRET,
                 algorithms=["HS256"],
-                options={"verify_aud": False}
+                options={"verify_aud": False, "require": ["exp", "sub"]},
             )
             if payload.get("sub") and payload.get("email"):
                 return {
@@ -96,6 +96,12 @@ def _get_or_create_supabase_user(db: Session, sb_user: Dict[str, Any]) -> User:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail={"error": {"code": "ACCOUNT_DEACTIVATED", "message": "Account is deactivated."}}
+            )
+
+        if user.organisation and user.organisation.status != "ACTIVE":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={"error": {"code": "ORGANISATION_INACTIVE", "message": "Organisation is inactive or suspended."}}
             )
 
         # Unauthorized Account Linking Protection:
@@ -176,7 +182,18 @@ def get_current_user(
 
     # Step 1: Attempt local application JWT verification
     try:
-        payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
+        payload = jwt.decode(
+            token,
+            settings.SECRET_KEY,
+            algorithms=[settings.ALGORITHM],
+            options={"require": ["exp", "sub"]},
+        )
+        token_type = payload.get("token_type")
+        if token_type is not None and token_type != "access":
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail={"error": {"code": "INVALID_TOKEN", "message": "Invalid access token type."}}
+            )
         user_id = payload.get("sub")
         org_id = payload.get("org_id")
         jwt_token_version = payload.get("token_version")
@@ -198,10 +215,9 @@ def get_current_user(
                 )
 
             # Session Invalidation / Token Version Enforcement:
-            # If the token contains a token_version that doesn't match the user's current version,
-            # it was revoked (e.g. via password reset or explicit session termination).
+            # Missing or mismatched token_version rejects revoked/forged legacy tokens.
             expected_version = user.token_version or 1
-            if jwt_token_version is not None and jwt_token_version != expected_version:
+            if jwt_token_version != expected_version:
                 raise HTTPException(
                     status_code=status.HTTP_401_UNAUTHORIZED,
                     detail={"error": {"code": "TOKEN_REVOKED", "message": "Session has been invalidated. Please log in again."}}

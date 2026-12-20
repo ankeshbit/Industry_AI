@@ -82,7 +82,11 @@ def create_machine(
         rated_parameters=rated_parameters or {}
     )
     db.add(machine)
-    db.commit()
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
     db.refresh(machine)
     return machine
 
@@ -132,7 +136,11 @@ def update_machine(
         if field in updates:
             setattr(machine, field, updates[field])
 
-    db.commit()
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
     db.refresh(machine)
     return machine
 
@@ -140,7 +148,11 @@ def archive_machine(db: Session, org_id: str, machine_id: str) -> Machine:
     """Archives machine. Archived machines reject new dataset creations (AC-MM-2)."""
     machine = get_machine(db, org_id, machine_id)
     machine.archived_at = datetime.utcnow()
-    db.commit()
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
     db.refresh(machine)
     return machine
 

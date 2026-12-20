@@ -79,6 +79,10 @@ def run_migrations_online() -> None:
     url = config.get_main_option("sqlalchemy.url")
     if not url or "driver://user:pass" in url:
         url = normalize_database_url(os.getenv("DATABASE_URL") or settings.DATABASE_URL)
+    if not (url or "").strip():
+        raise RuntimeError(
+            "CRITICAL CONFIGURATION ERROR: DATABASE_URL must be configured to run Alembic migrations."
+        )
 
     connectable = create_engine(
         url,
@@ -86,15 +90,18 @@ def run_migrations_online() -> None:
         connect_args=build_connect_args(url),
     )
 
-    with connectable.connect() as connection:
-        context.configure(
-            connection=connection,
-            target_metadata=target_metadata,
-            compare_type=True,
-        )
+    try:
+        with connectable.connect() as connection:
+            context.configure(
+                connection=connection,
+                target_metadata=target_metadata,
+                compare_type=True,
+            )
 
-        with context.begin_transaction():
-            context.run_migrations()
+            with context.begin_transaction():
+                context.run_migrations()
+    finally:
+        connectable.dispose()
 
 
 if context.is_offline_mode():

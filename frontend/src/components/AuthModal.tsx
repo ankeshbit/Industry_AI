@@ -7,19 +7,32 @@ import { ForgotPasswordModal } from './ForgotPasswordModal';
 interface AuthModalProps {
   onSuccess: (user: User) => void;
   initialView?: 'auth' | 'forgot_password';
+  initialNotice?: string | null;
+  onClearNotice?: () => void;
 }
 
-export const AuthModal: React.FC<AuthModalProps> = ({ onSuccess, initialView = 'auth' }) => {
+export const AuthModal: React.FC<AuthModalProps> = ({
+  onSuccess,
+  initialView = 'auth',
+  initialNotice = null,
+  onClearNotice,
+}) => {
   const [view, setView] = useState<'auth' | 'forgot_password'>(initialView);
   const [tab, setTab] = useState<'login' | 'register'>('login');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [fullName, setFullName] = useState('');
   const [orgName, setOrgName] = useState('');
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(initialNotice);
   const [successInfo, setSuccessInfo] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [supabaseActive, setSupabaseActive] = useState(isSupabaseConfigured());
+
+  useEffect(() => {
+    if (initialNotice) {
+      setError(initialNotice);
+    }
+  }, [initialNotice]);
 
   useEffect(() => {
     // Check if session was invalidated
@@ -46,6 +59,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ onSuccess, initialView = '
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    onClearNotice?.();
     setSuccessInfo(null);
     setLoading(true);
 

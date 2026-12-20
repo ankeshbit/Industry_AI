@@ -18,7 +18,7 @@ from sqlalchemy import text
 
 import backend.app.models  # noqa: F401  (registers all SQLAlchemy models on Base.metadata)
 from backend.app.config import settings
-from backend.app.database import engine, SessionLocal
+from backend.app.database import engine, SessionLocal, check_database_connection
 from backend.app.migrations import ensure_database_schema, verify_database_schema
 from backend.app.seed import seed_database
 from backend.app.api.auth import router as auth_router, users_router
@@ -38,19 +38,30 @@ logger = logging.getLogger("industria_ai")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Ensure configured storage directory exists before serving traffic
-    settings.ensure_storage_dir()
+    # Ensure configuration & storage directory are valid before connecting
+    settings.validate_configuration()
 
-    # Ensure authoritative Alembic schema migrations are applied/verified before accepting traffic
-    ensure_database_schema(engine)
-
-    # Seed deterministic reference data (categories, profiles, production model registry)
-    db = SessionLocal()
     try:
-        seed_database(db)
+        # Verify primary database connectivity before applying/checking schema
+        check_database_connection(engine)
+
+        # Ensure authoritative Alembic schema migrations are applied/verified before accepting traffic
+        ensure_database_schema(engine)
+
+        # Seed deterministic reference data (categories, profiles, production model registry)
+        db = SessionLocal()
+        try:
+            seed_database(db)
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+        yield
     finally:
-        db.close()
-    yield
+        # Cleanly close all pooled database connections on FastAPI shutdown
+        engine.dispose()
 
 app = FastAPI(
     title="INDUSTRIA AI",
@@ -186,8 +197,7 @@ def readiness_check(response: Response):
 
     # 1. Database Connectivity & Authoritative Alembic Schema Check
     try:
-        with engine.connect() as conn:
-            conn.execute(text("SELECT 1"))
+        check_database_connection(engine)
     except Exception as e:
         is_ready = False
         db_status = f"disconnected: {str(e)}"

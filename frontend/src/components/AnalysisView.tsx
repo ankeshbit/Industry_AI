@@ -50,6 +50,7 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
   const [activeStage, setActiveStage] = useState<'prepare' | 'analyze' | 'results'>('prepare');
 
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [machines, setMachines] = useState<Machine[]>([]);
   const [datasets, setDatasets] = useState<Array<DatasetItem & { machine_name?: string }>>([]);
   const [selectedMachineId, setSelectedMachineId] = useState<string>('');
@@ -88,20 +89,27 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
   useEffect(() => {
     async function loadInitial() {
       setLoading(true);
+      setLoadError(null);
       try {
         const machs = await api.machines.list();
         setMachines(machs);
 
         const allDatasets: Array<DatasetItem & { machine_name?: string }> = [];
+        let partialFailure: string | null = null;
         for (const m of machs) {
           try {
             const mDs = await api.datasets.listForMachine(m.id);
             mDs.forEach((ds) => allDatasets.push({ ...ds, machine_name: m.name }));
-          } catch {
-            // ignore
+          } catch (err: any) {
+            if (!partialFailure) {
+              partialFailure = err?.message || 'Unable to load datasets for one or more machines.';
+            }
           }
         }
         setDatasets(allDatasets);
+        if (partialFailure) {
+          setLoadError(partialFailure);
+        }
 
         // Pre-select dataset (and matching machine filter if applicable)
         if (initialDatasetId && allDatasets.some((d) => d.id === initialDatasetId)) {
@@ -115,8 +123,9 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
           loadAnalysisResult(initialResultId);
           setActiveStage('results');
         }
-      } catch (err) {
+      } catch (err: any) {
         console.error('Failed to load analysis workspace data:', err);
+        setLoadError(err?.message || 'Unable to load datasets from the backend server.');
       } finally {
         setLoading(false);
       }
@@ -362,6 +371,13 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
           if (job.progress_percent) {
             setAnalysisProgress(Math.max(45, Math.min(90, job.progress_percent)));
           }
+          if (job.status === 'RETRY_WAIT') {
+            setAnalysisStepText(job.user_message || 'Temporary processing delay; waiting for automatic retry...');
+          } else if (job.status === 'QUEUED') {
+            setAnalysisStepText('Analysis job queued for background worker...');
+          } else if (job.current_step) {
+            setAnalysisStepText(`Processing analysis (${job.current_step})...`);
+          }
         });
         resultId = completedJob.analysis_result_id;
       }
@@ -502,7 +518,15 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
             </p>
           </div>
 
-          {datasets.length === 0 ? (
+          {loadError && (
+            <div role="alert" className="bg-rose-50 border border-rose-200 rounded-xl px-4 py-3 text-xs text-rose-800 font-medium">
+              {loadError}
+            </div>
+          )}
+
+          {loading ? (
+            <div className="py-10 text-center text-xs text-slate-500">Loading datasets...</div>
+          ) : datasets.length === 0 && !loadError ? (
             <div className="py-10 text-center space-y-3">
               <div className="w-12 h-12 rounded-xl bg-sky-50 border border-sky-100 flex items-center justify-center text-sky-600 mx-auto">
                 <UploadCloud className="w-6 h-6" />
@@ -518,7 +542,7 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
                 Upload Dataset Now
               </button>
             </div>
-          ) : (
+          ) : datasets.length === 0 ? null : (
             <div className="space-y-4">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>

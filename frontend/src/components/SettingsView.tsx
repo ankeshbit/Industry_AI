@@ -28,6 +28,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ currentUser, onSelec
   const [machines, setMachines] = useState<Machine[]>([]);
   const [categories, setCategories] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<'equipment' | 'tenant' | 'database' | 'governance'>('equipment');
 
   const isOrgAdmin = currentUser.role === 'ORG_ADMIN';
@@ -60,8 +61,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ currentUser, onSelec
   const loadData = async () => {
     try {
       setLoading(true);
+      setLoadError(null);
       const [machs, cats] = await Promise.all([
-        api.machines.list(), 
+        api.machines.list(),
         api.machines.categories()
       ]);
       setMachines(machs);
@@ -76,12 +78,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ currentUser, onSelec
           setOrgDetails(orgInfo);
           setOrgNameEdit(orgInfo.name);
           setOrgTimezoneEdit(orgInfo.timezone || 'UTC');
-        } catch {
-          // Non-admin or restricted session
+        } catch (adminErr: any) {
+          if (adminErr?.status !== 403) {
+            setTeamNotice({ type: 'error', text: adminErr?.message || 'Unable to load organisation administration data.' });
+          }
         }
       }
-    } catch (e) {
+    } catch (e: any) {
       console.error('Failed to load machine data:', e);
+      setLoadError(e?.message || 'Unable to load asset inventory from the backend server.');
     } finally {
       setLoading(false);
     }
@@ -191,6 +196,24 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ currentUser, onSelec
   return (
     <div className="space-y-6">
       {/* Top Header */}
+      {loadError && (
+        <div
+          role="alert"
+          className="bg-rose-50 border border-rose-200 rounded-xl px-4 py-3 flex items-center justify-between gap-3 text-xs text-rose-800"
+        >
+          <div className="flex items-center gap-2 font-medium">
+            <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+            <span>{loadError}</span>
+          </div>
+          <button
+            onClick={loadData}
+            className="px-3 py-1.5 rounded-lg bg-white border border-rose-200 hover:bg-rose-100 text-rose-800 font-semibold shrink-0"
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 border-b border-slate-200 pb-5">
         <div className="flex items-center gap-3">
           <img src="/logo.png" alt="Industry AI Logo" className="w-9 h-9 object-contain shrink-0" />

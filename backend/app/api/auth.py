@@ -2,6 +2,7 @@
 Authentication Endpoints for INDUSTRIA AI (PRD v1.2 §13.2, §15, AC-ORG-1, AC-SEC-1)
 """
 
+from datetime import datetime
 import secrets
 from typing import Optional, Dict, Any, List
 from pydantic import BaseModel, EmailStr, Field
@@ -10,12 +11,12 @@ from sqlalchemy.orm import Session
 
 from backend.app.database import get_db
 from backend.app.config import settings
-from backend.app.models.auth import User, Organisation
+from backend.app.models.auth import User, Organisation, RefreshToken
 from backend.app.api.deps import get_current_user, require_org_admin
 from backend.app.services.auth_service import (
     register_organisation, login_user, rotate_refresh_token,
     revoke_refresh_token, request_password_reset, verify_reset_token,
-    reset_user_password, hash_password
+    reset_user_password, hash_password, validate_password_strength
 )
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
@@ -284,6 +285,7 @@ def create_organisation_user(
         )
 
     raw_password = req.password or secrets.token_urlsafe(24)
+    validate_password_strength(raw_password)
     pw_hash = hash_password(raw_password)
 
     new_user = User(
@@ -349,12 +351,21 @@ def update_user_membership(
                     detail={"error": {"code": "LAST_ORG_ADMIN", "message": "The last active Org Admin cannot be removed or deactivated."}}
                 )
 
+    revoke_sessions = False
     if req.role is not None:
         target.role = req.role
         target.token_version = (target.token_version or 1) + 1
+        revoke_sessions = True
     if req.is_active is not None:
         target.is_active = req.is_active
         target.token_version = (target.token_version or 1) + 1
+        revoke_sessions = True
+
+    if revoke_sessions:
+        db.query(RefreshToken).filter(
+            RefreshToken.user_id == target.id,
+            RefreshToken.revoked_at.is_(None),
+        ).update({"revoked_at": datetime.utcnow()}, synchronize_session=False)
 
     db.commit()
     db.refresh(target)

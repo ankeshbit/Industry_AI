@@ -54,6 +54,25 @@ def clear_model_cache() -> None:
     _MODEL_CACHE.clear()
 
 
+EXPECTED_FEATURE_SCHEMAS: Dict[str, List[str]] = {
+    "WITH_TYPE": [
+        "Type",
+        "Air temperature [K]",
+        "Process temperature [K]",
+        "Rotational speed [rpm]",
+        "Torque [Nm]",
+        "Tool wear [min]",
+    ],
+    "NO_TYPE": [
+        "Air temperature [K]",
+        "Process temperature [K]",
+        "Rotational speed [rpm]",
+        "Torque [Nm]",
+        "Tool wear [min]",
+    ],
+}
+
+
 def resolve_expected_artifact(configuration: str) -> Tuple[str, Path, Path]:
     """
     Returns (artifact_filename, artifact_path, metadata_path) for a given configuration.
@@ -134,6 +153,22 @@ def validate_model_bundle_structure(bundle: Any, expected_config: str) -> None:
             detail={"error": {"code": "CONFIGURATION_MISMATCH", "message": f"Artifact configuration '{bundle_config}' does not match profile '{expected_norm}'."}}
         )
 
+    expected_features = EXPECTED_FEATURE_SCHEMAS[expected_norm]
+    bundle_features = list(bundle["feature_names"])
+    if bundle_features != expected_features:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={
+                "error": {
+                    "code": "FEATURE_SCHEMA_MISMATCH",
+                    "message": (
+                        f"Artifact feature schema/order {bundle_features} does not match expected "
+                        f"'{expected_norm}' training schema {expected_features}."
+                    ),
+                }
+            },
+        )
+
 
 def resolve_and_load_model(db: Session, profile: PipelineProfile) -> LoadedModelBundle:
     """
@@ -184,27 +219,58 @@ def resolve_and_load_model(db: Session, profile: PipelineProfile) -> LoadedModel
             detail={"error": {"code": "MODEL_ARTIFACT_UNREADABLE", "message": f"Failed to read model artifact: {str(e)}"}}
         )
 
-    # Read metadata JSON if present to check expected hash
+    # Read metadata JSON if present to check expected hash (fail loudly if malformed JSON)
     metadata: Dict[str, Any] = {}
     if metadata_path.exists():
         try:
             with open(metadata_path, "r", encoding="utf-8") as f:
                 metadata = json.load(f)
-            expected_hash = metadata.get("artifact_sha256")
-            if expected_hash and actual_sha256 != expected_hash:
-                raise HTTPException(
-                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                    detail={
-                        "error": {
-                            "code": "MODEL_ARTIFACT_CORRUPTED",
-                            "message": f"Model artifact '{artifact_file}' failed checksum verification. Expected {expected_hash}, got {actual_sha256}."
-                        }
+        except Exception as e:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail={
+                    "error": {
+                        "code": "MODEL_METADATA_CORRUPTED",
+                        "message": f"Model metadata file '{metadata_path.name}' is corrupted or unreadable: {str(e)}"
                     }
-                )
-        except HTTPException:
-            raise
-        except Exception:
-            pass
+                }
+            )
+        if not isinstance(metadata, dict):
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail={
+                    "error": {
+                        "code": "MODEL_METADATA_CORRUPTED",
+                        "message": f"Model metadata file '{metadata_path.name}' must be a JSON object."
+                    }
+                }
+            )
+        expected_hash = metadata.get("artifact_sha256")
+        if expected_hash and actual_sha256 != expected_hash:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail={
+                    "error": {
+                        "code": "MODEL_ARTIFACT_CORRUPTED",
+                        "message": f"Model artifact '{artifact_file}' failed checksum verification. Expected {expected_hash}, got {actual_sha256}."
+                    }
+                }
+            )
+
+    registry_hash = (model_record.thresholds or {}).get("artifact_sha256")
+    if registry_hash and actual_sha256 != registry_hash:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={
+                "error": {
+                    "code": "MODEL_REGISTRY_MISMATCH",
+                    "message": (
+                        f"Database model registry checksum ({registry_hash}) does not match "
+                        f"artifact '{artifact_file}' on disk ({actual_sha256})."
+                    )
+                }
+            }
+        )
 
     # 5. Check in-memory cache
     cache_key = (str(artifact_path), actual_sha256)

@@ -35,6 +35,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
   const [selectedMachineId, setSelectedMachineId] = useState<string>('ALL');
   const [datasets, setDatasets] = useState<Array<DatasetItem & { machine_name?: string; asset_tag?: string; has_analysis?: boolean; analysis_id?: string }>>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [downloadingTemplate, setDownloadingTemplate] = useState(false);
 
@@ -43,43 +44,51 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
   const [previewDatasetName, setPreviewDatasetName] = useState<string>('');
   const [previewData, setPreviewData] = useState<any[]>([]);
   const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
 
   const loadDatasetsData = async () => {
     setLoading(true);
+    setLoadError(null);
     try {
       const machs = await api.machines.list();
       setMachines(machs);
 
       const allDatasets: Array<DatasetItem & { machine_name?: string; asset_tag?: string; has_analysis?: boolean; analysis_id?: string }> = [];
+      let partialError: string | null = null;
 
       for (const m of machs) {
-        try {
-          const [mDs, mAnalyses] = await Promise.all([
-            api.datasets.listForMachine(m.id).catch(() => []),
-            api.analyses.getMachineAnalyses(m.id).catch(() => []),
-          ]);
-
-          mDs.forEach((ds) => {
-            const matchedAnalysis = ds.current_version_id
-              ? mAnalyses.find((a: AnalysisResult) => a.provenance?.dataset?.id === ds.current_version_id)
-              : undefined;
-            allDatasets.push({
-              ...ds,
-              machine_id: ds.machine_id || m.id,
-              machine_name: m.name,
-              asset_tag: m.asset_tag,
-              has_analysis: Boolean(matchedAnalysis),
-              analysis_id: matchedAnalysis?.id,
-            });
-          });
-        } catch {
-          // ignore
+        const [dsRes, anRes] = await Promise.allSettled([
+          api.datasets.listForMachine(m.id),
+          api.analyses.getMachineAnalyses(m.id),
+        ]);
+        const mDs = dsRes.status === 'fulfilled' ? dsRes.value : [];
+        const mAnalyses = anRes.status === 'fulfilled' ? anRes.value : [];
+        if (dsRes.status === 'rejected' && !partialError) {
+          partialError = dsRes.reason?.message || 'Unable to load datasets for one or more machines.';
         }
+
+        mDs.forEach((ds) => {
+          const matchedAnalysis = ds.current_version_id
+            ? mAnalyses.find((a: AnalysisResult) => a.provenance?.dataset?.id === ds.current_version_id)
+            : undefined;
+          allDatasets.push({
+            ...ds,
+            machine_id: ds.machine_id || m.id,
+            machine_name: m.name,
+            asset_tag: m.asset_tag,
+            has_analysis: Boolean(matchedAnalysis),
+            analysis_id: matchedAnalysis?.id,
+          });
+        });
       }
 
       setDatasets(allDatasets);
-    } catch (err) {
+      if (partialError) {
+        setLoadError(partialError);
+      }
+    } catch (err: any) {
       console.error('Error fetching datasets:', err);
+      setLoadError(err?.message || 'Unable to load datasets from the backend server.');
     } finally {
       setLoading(false);
     }
@@ -112,11 +121,13 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
     setPreviewVersionId(versionId);
     setPreviewDatasetName(dsName);
     setPreviewLoading(true);
+    setPreviewError(null);
     try {
       const res = await api.datasets.getPreview(versionId);
       setPreviewData(res.preview || []);
-    } catch {
+    } catch (err: any) {
       setPreviewData([]);
+      setPreviewError(err?.message || 'Unable to load dataset preview from backend.');
     } finally {
       setPreviewLoading(false);
     }
@@ -165,6 +176,24 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
       </div>
 
       {/* 2. Supported Data Requirements Guide (Simplified & Friendly) */}
+      {loadError && (
+        <div
+          role="alert"
+          className="bg-rose-50 border border-rose-200 rounded-xl px-4 py-3 flex items-center justify-between gap-3 text-xs text-rose-800"
+        >
+          <div className="flex items-center gap-2 font-medium">
+            <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+            <span>{loadError}</span>
+          </div>
+          <button
+            onClick={loadDatasetsData}
+            className="px-3 py-1.5 rounded-lg bg-white border border-rose-200 hover:bg-rose-100 text-rose-800 font-semibold shrink-0"
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
       <div className="bg-white border border-slate-200/90 rounded-2xl p-5 shadow-xs space-y-3">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2 text-xs font-bold text-slate-800">
@@ -375,6 +404,10 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
 
             {previewLoading ? (
               <div className="py-12 text-center text-xs text-slate-500">Loading dataset rows...</div>
+            ) : previewError ? (
+              <div role="alert" className="py-6 px-4 rounded-xl bg-rose-50 border border-rose-200 text-center text-xs text-rose-800 font-medium">
+                {previewError}
+              </div>
             ) : previewData.length === 0 ? (
               <div className="py-8 text-center text-xs text-slate-500">No preview records available for this dataset version.</div>
             ) : (

@@ -4,8 +4,97 @@
 
 import { supabase, isSupabaseConfigured, initSupabaseClient, getSupabaseClient } from './utils/supabase/client';
 
-// .env.example documents VITE_API_BASE_URL, but it was never read; default keeps the dev proxy / nginx setup working
-const BASE_URL: string = (import.meta.env.VITE_API_BASE_URL as string | undefined) || '/api/v1';
+// Normalize VITE_API_BASE_URL without trailing slash; default preserves Vite dev proxy & Nginx /api/ routing
+export function resolveApiBaseUrl(rawUrl?: string): string {
+  const trimmed = (rawUrl ?? '').trim().replace(/\/+$/, '');
+  return trimmed || '/api/v1';
+}
+
+const BASE_URL: string = resolveApiBaseUrl(import.meta.env.VITE_API_BASE_URL as string | undefined);
+const DEFAULT_REQUEST_TIMEOUT_MS = 30000;
+const UPLOAD_TIMEOUT_MS = 120000;
+const AUTH_TIMEOUT_MS = 10000;
+
+export interface ApiErrorShape {
+  code?: string;
+  message: string;
+  status?: number;
+  details?: any;
+}
+
+async function extractApiError(res: Response): Promise<ApiErrorShape> {
+  const fallbackMessage = res.statusText || `HTTP ${res.status}`;
+  const body = await res.json().catch(() => null);
+  if (body && typeof body === 'object') {
+    if (body.error && typeof body.error === 'object') {
+      return {
+        ...body.error,
+        message: body.error.message || fallbackMessage,
+        status: res.status,
+      };
+    }
+    if (typeof body.detail === 'string') {
+      return { message: body.detail, status: res.status };
+    }
+    if (Array.isArray(body.detail) && body.detail.length > 0) {
+      const firstMsg = body.detail[0]?.msg || JSON.stringify(body.detail[0]);
+      return { code: 'VALIDATION_ERROR', message: firstMsg, status: res.status, details: body.detail };
+    }
+    if (body.detail && typeof body.detail === 'object' && body.detail.error) {
+      return {
+        ...body.detail.error,
+        message: body.detail.error.message || fallbackMessage,
+        status: res.status,
+      };
+    }
+  }
+  return { message: fallbackMessage, status: res.status };
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS
+): Promise<Response> {
+  const canAbort = typeof AbortController !== 'undefined';
+  const controller = canAbort ? new AbortController() : null;
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  if (controller) {
+    if (init.signal) {
+      if (init.signal.aborted) {
+        controller.abort();
+      } else {
+        init.signal.addEventListener('abort', () => controller.abort(), { once: true });
+      }
+    }
+    timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+  }
+
+  try {
+    return await fetch(url, controller ? { ...init, signal: controller.signal } : init);
+  } catch (err: any) {
+    if (timedOut) {
+      throw {
+        code: 'REQUEST_TIMEOUT',
+        message: 'Request timed out while waiting for the backend server.',
+      };
+    }
+    if (err?.name === 'AbortError') {
+      throw { code: 'REQUEST_ABORTED', message: 'Request was cancelled.' };
+    }
+    throw {
+      code: 'NETWORK_ERROR',
+      message: 'Unable to reach the backend server. Please verify the API service is running.',
+    };
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
 
 export interface User {
   id: string;
@@ -234,10 +323,9 @@ async function fetchAuthConfigOnce(forceRefresh = false): Promise<AuthModeConfig
   }
   if (!authConfigInFlight) {
     authConfigInFlight = (async () => {
-      const res = await fetch(`${BASE_URL}/auth/config`);
+      const res = await fetchWithTimeout(`${BASE_URL}/auth/config`, {}, AUTH_TIMEOUT_MS);
       if (!res.ok) {
-        const errorJson = await res.json().catch(() => ({ error: { message: res.statusText } }));
-        throw errorJson.error || { message: res.statusText, status: res.status };
+        throw await extractApiError(res);
       }
       const cfg: AuthModeConfig = await res.json();
       applyAuthConfig(cfg);
@@ -288,11 +376,15 @@ async function refreshAccessToken(): Promise<boolean> {
         const refreshToken = localStorage.getItem('refresh_token');
         if (!refreshToken) return false;
 
-        const res = await fetch(`${BASE_URL}/auth/refresh`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ refresh_token: refreshToken }),
-        });
+        const res = await fetchWithTimeout(
+          `${BASE_URL}/auth/refresh`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ refresh_token: refreshToken }),
+          },
+          AUTH_TIMEOUT_MS
+        );
         if (!res.ok) {
           localStorage.removeItem('access_token');
           localStorage.removeItem('refresh_token');
@@ -313,14 +405,26 @@ async function refreshAccessToken(): Promise<boolean> {
 }
 
 /** fetch() that retries once with a refreshed access token on 401 (skipped for auth endpoints). */
-async function authedFetch(url: string, init: RequestInit = {}): Promise<Response> {
+async function authedFetch(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS
+): Promise<Response> {
   const build = (): RequestInit => ({
     ...init,
     headers: { ...(init.headers as Record<string, string>), ...getAuthHeader() },
   });
-  let res = await fetch(url, build());
-  if (res.status === 401 && !url.includes('/auth/') && (await refreshAccessToken())) {
-    res = await fetch(url, build());
+  const hadAccessToken = Boolean(localStorage.getItem('access_token'));
+  let res = await fetchWithTimeout(url, build(), timeoutMs);
+  if (res.status === 401 && !url.includes('/auth/')) {
+    const refreshed = await refreshAccessToken();
+    if (refreshed) {
+      res = await fetchWithTimeout(url, build(), timeoutMs);
+    } else if (hadAccessToken && typeof window !== 'undefined') {
+      localStorage.removeItem('access_token');
+      localStorage.removeItem('refresh_token');
+      window.dispatchEvent(new CustomEvent('industria:auth-expired', { detail: { status: 401 } }));
+    }
   }
   return res;
 }
@@ -334,10 +438,7 @@ export async function request<T>(endpoint: string, options: RequestInit = {}): P
 
   const res = await authedFetch(url, { ...options, headers });
   if (!res.ok) {
-    const errorJson = await res.json().catch(() => ({
-      error: { message: res.statusText || `HTTP ${res.status}`, status: res.status },
-    }));
-    throw errorJson.error || { message: res.statusText || `HTTP ${res.status}`, status: res.status };
+    throw await extractApiError(res);
   }
   return res.json();
 }
@@ -412,11 +513,15 @@ export const api = {
       }
       const refreshToken = localStorage.getItem('refresh_token');
       if (refreshToken && provider === 'local') {
-        fetch(`${BASE_URL}/auth/logout`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ refresh_token: refreshToken }),
-        }).catch(() => undefined);
+        await fetchWithTimeout(
+          `${BASE_URL}/auth/logout`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ refresh_token: refreshToken }),
+          },
+          5000
+        ).catch(() => undefined);
       }
       localStorage.removeItem('access_token');
       localStorage.removeItem('refresh_token');
@@ -508,13 +613,16 @@ export const api = {
     upload: async (datasetId: string, file: File) => {
       const formData = new FormData();
       formData.append('file', file);
-      const res = await authedFetch(`${BASE_URL}/datasets/${datasetId}/versions/upload`, {
-        method: 'POST',
-        body: formData,
-      });
+      const res = await authedFetch(
+        `${BASE_URL}/datasets/${datasetId}/versions/upload`,
+        {
+          method: 'POST',
+          body: formData,
+        },
+        UPLOAD_TIMEOUT_MS
+      );
       if (!res.ok) {
-        const error = await res.json().catch(() => ({ error: { message: res.statusText } }));
-        throw error.error || { message: res.statusText };
+        throw await extractApiError(res);
       }
       return res.json();
     },
@@ -580,8 +688,12 @@ export const api = {
     exportUrl: (resultId: string, format: 'csv' | 'json' = 'csv') =>
       `${BASE_URL}/analyses/${resultId}/export?format=${format}`,
     exportPredictions: async (resultId: string, format: 'csv' | 'json' = 'csv') => {
-      const res = await authedFetch(`${BASE_URL}/analyses/${resultId}/export?format=${format}`);
-      if (!res.ok) throw new Error('Failed to download prediction export.');
+      const res = await authedFetch(
+        `${BASE_URL}/analyses/${resultId}/export?format=${format}`,
+        {},
+        UPLOAD_TIMEOUT_MS
+      );
+      if (!res.ok) throw await extractApiError(res);
       return res.blob();
     },
     getMachineAnalyses: (machineId: string) => request<AnalysisResult[]>(`/machines/${machineId}/analyses`),
@@ -591,7 +703,7 @@ export const api = {
     list: () => request<ModelInfo[]>('/models'),
     getTemplate: async (profileId: string) => {
       const res = await authedFetch(`${BASE_URL}/pipeline-profiles/${profileId}/template`, { method: 'GET' });
-      if (!res.ok) throw new Error('Failed to download template.');
+      if (!res.ok) throw await extractApiError(res);
       return res.text();
     },
   },

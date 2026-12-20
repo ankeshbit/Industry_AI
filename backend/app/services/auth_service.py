@@ -55,16 +55,18 @@ def validate_password_strength(password: str) -> None:
         )
 
 def create_access_token(user_id: str, org_id: str, role: str, token_version: int = 1) -> Tuple[str, int]:
-    """Creates a short-lived access JWT containing sub, org_id, role, and token_version claims."""
+    """Creates a short-lived access JWT containing sub, org_id, role, token_version, and token_type claims."""
     expires_delta = timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
-    expire = datetime.utcnow() + expires_delta
+    now = datetime.utcnow()
+    expire = now + expires_delta
     payload = {
         "sub": user_id,
         "org_id": org_id,
         "role": role,
         "token_version": token_version,
+        "token_type": "access",
         "exp": expire,
-        "iat": datetime.utcnow()
+        "iat": now,
     }
     encoded_jwt = jwt.encode(payload, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
     return encoded_jwt, int(expires_delta.total_seconds())
@@ -111,7 +113,8 @@ def register_organisation(
         )
 
     # Generic response if email already exists (PRD v1.2 §8.1 line 745)
-    existing_user = db.query(User).filter(User.email == email.lower()).first()
+    normalized_email = email.strip().lower()
+    existing_user = db.query(User).filter(User.email == normalized_email).first()
     if existing_user:
         return {
             "message": "If this email is eligible for registration, an onboarding confirmation has been sent.",
@@ -146,7 +149,7 @@ def register_organisation(
     # Create Org Admin User
     user = User(
         organisation_id=org.id,
-        email=email.lower(),
+        email=normalized_email,
         full_name=full_name,
         password_hash=hash_password(password),
         role="ORG_ADMIN",
@@ -166,7 +169,8 @@ def login_user(db: Session, email: str, password: str) -> dict:
     """
     Authenticates user, tracks failed logins, locks account after 5 failed attempts (PRD v1.2 §13.2, §15, AC-SEC-1).
     """
-    user = db.query(User).filter(User.email == email.lower()).first()
+    normalized_email = email.strip().lower()
+    user = db.query(User).filter(User.email == normalized_email).first()
     if not user:
         verify_password(password, _DUMMY_HASH)
         raise HTTPException(
@@ -178,6 +182,12 @@ def login_user(db: Session, email: str, password: str) -> dict:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail={"error": {"code": "ACCOUNT_DEACTIVATED", "message": "User account is deactivated."}}
+        )
+
+    if user.organisation and user.organisation.status != "ACTIVE":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"error": {"code": "ORGANISATION_INACTIVE", "message": "Organisation is inactive or suspended."}}
         )
 
     # Check lockout
@@ -297,11 +307,41 @@ def rotate_refresh_token(db: Session, token_string: str) -> dict:
             detail={"error": {"code": "UNAUTHENTICATED", "message": "User not found or inactive."}}
         )
 
-    # Revoke current token
-    rf.revoked_at = datetime.utcnow()
+    if user.organisation and user.organisation.status != "ACTIVE":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"error": {"code": "ORGANISATION_INACTIVE", "message": "Organisation is inactive or suspended."}}
+        )
 
-    # Issue new token in same family
-    new_token_str = create_refresh_token(db, user, family_id=rf.family_id)
+    # Atomic compare-and-set revocation: prevents concurrent refresh calls from issuing duplicate tokens
+    now = datetime.utcnow()
+    revoked_count = db.query(RefreshToken).filter(
+        RefreshToken.id == rf.id,
+        RefreshToken.revoked_at.is_(None),
+    ).update({"revoked_at": now}, synchronize_session=False)
+
+    if revoked_count != 1:
+        db.query(RefreshToken).filter(RefreshToken.family_id == rf.family_id).update(
+            {"revoked_at": now}, synchronize_session=False
+        )
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={"error": {"code": "TOKEN_REUSE_DETECTED", "message": "Refresh token reuse detected; session revoked."}}
+        )
+
+    # Issue new token in same family (commit rotates both atomically)
+    raw_new_token = str(uuid.uuid4()) + str(uuid.uuid4())
+    new_rf = RefreshToken(
+        organisation_id=user.organisation_id,
+        user_id=user.id,
+        family_id=rf.family_id,
+        token_hash=hash_password(raw_new_token),
+        expires_at=now + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS),
+    )
+    db.add(new_rf)
+    db.commit()
+    new_token_str = f"{new_rf.id}:{raw_new_token}"
     access_token, expires_in = create_access_token(
         user.id, user.organisation_id, user.role, token_version=user.token_version or 1
     )

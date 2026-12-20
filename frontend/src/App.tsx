@@ -48,6 +48,7 @@ export function App() {
 
   // Workflow & Interactive Inter-View State
   const [authInitialView, setAuthInitialView] = useState<'auth' | 'forgot_password'>('auth');
+  const [sessionNotice, setSessionNotice] = useState<string | null>(null);
   const [activeMachineForUpload, setActiveMachineForUpload] = useState<string | null>(null);
   const [activeCheck, setActiveCheck] = useState<CompatibilityCheck | null>(null);
   const [targetAnalysisId, setTargetAnalysisId] = useState<string | null>(null);
@@ -112,10 +113,9 @@ export function App() {
           clearSessionStorage();
           setCurrentUser(null);
           if (e?.code === 'TOKEN_REVOKED') {
-            sessionStorage.setItem(
-              'session_invalidated_notice',
-              'Your session has been invalidated for security. Please sign in again.'
-            );
+            const msg = 'Your session has been invalidated for security. Please sign in again.';
+            sessionStorage.setItem('session_invalidated_notice', msg);
+            setSessionNotice(msg);
           }
         } finally {
           if (pendingMe?.token === token) {
@@ -254,8 +254,23 @@ export function App() {
 
     initializeAuth();
 
+    const handleAuthExpired = () => {
+      if (!isActive || !hasSyncedUserRef.current) return;
+      bumpGeneration();
+      pendingMe = null;
+      clearSessionStorage();
+      const msg = 'Your session expired or was revoked. Please sign in again.';
+      sessionStorage.setItem('session_invalidated_notice', msg);
+      setSessionNotice(msg);
+      setCurrentUser(null);
+      setAuthChecked(true);
+    };
+
+    window.addEventListener('industria:auth-expired', handleAuthExpired);
+
     return () => {
       isActive = false;
+      window.removeEventListener('industria:auth-expired', handleAuthExpired);
       subscription?.unsubscribe();
       subscription = null;
     };
@@ -343,10 +358,13 @@ export function App() {
     return (
       <AuthModal
         initialView={authInitialView}
+        initialNotice={sessionNotice}
+        onClearNotice={() => setSessionNotice(null)}
         onSuccess={(user) => {
           authGenerationRef.current += 1;
           lastSyncedTokenRef.current = localStorage.getItem('access_token');
           hasSyncedUserRef.current = true;
+          setSessionNotice(null);
           setAuthInitialView('auth');
           setCurrentUser(user);
         }}
