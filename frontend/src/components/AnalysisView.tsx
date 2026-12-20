@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   api,
   Machine,
@@ -21,6 +21,9 @@ import {
   Download,
   Info,
   Shield,
+  ShieldCheck,
+  XCircle,
+  RefreshCw,
   Layers,
   ArrowRight,
   Sparkles,
@@ -54,6 +57,18 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
   const [selectedAnalysisId, setSelectedAnalysisId] = useState<string>(initialResultId || '');
   const [currentResult, setCurrentResult] = useState<AnalysisResult | null>(null);
   const [rows, setRows] = useState<any[]>([]);
+  const [page, setPage] = useState(1);
+  const [totalPages, setTotalPages] = useState(1);
+  const [totalRowCount, setTotalRowCount] = useState(0);
+
+  // Pre-Execution Compatibility & Explicit Acknowledgement State
+  const [compatibilityChecks, setCompatibilityChecks] = useState<CompatibilityCheck[]>([]);
+  const [selectedCheckId, setSelectedCheckId] = useState<string>('');
+  const [isCheckingCompatibility, setIsCheckingCompatibility] = useState<boolean>(false);
+  const [compatibilityError, setCompatibilityError] = useState<string | null>(null);
+  const [acknowledgedWarnings, setAcknowledgedWarnings] = useState<string[]>([]);
+  const [limitationAcknowledged, setLimitationAcknowledged] = useState<boolean>(false);
+  const checkRequestCounterRef = useRef<number>(0);
 
   // Execution & Progress State
   const [isAnalyzing, setIsAnalyzing] = useState(false);
@@ -88,11 +103,10 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
         }
         setDatasets(allDatasets);
 
-        // Pre-select first machine & dataset if available
-        if (machs.length > 0 && !selectedMachineId) {
-          setSelectedMachineId(machs[0].id);
-        }
-        if (allDatasets.length > 0 && !selectedDatasetId) {
+        // Pre-select dataset (and matching machine filter if applicable)
+        if (initialDatasetId && allDatasets.some((d) => d.id === initialDatasetId)) {
+          setSelectedDatasetId(initialDatasetId);
+        } else if (allDatasets.length > 0 && !selectedDatasetId) {
           setSelectedDatasetId(allDatasets[0].id);
         }
 
@@ -108,75 +122,270 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
       }
     }
     loadInitial();
-  }, [initialResultId]);
+  }, [initialResultId, initialDatasetId]);
 
   // Load Analysis Result Details & Prediction Rows
-  const loadAnalysisResult = async (resId: string) => {
+  const loadAnalysisResult = async (resId: string, pageNum = 1) => {
     try {
       const [resData, rowsData] = await Promise.all([
         api.analyses.get(resId),
-        api.analyses.getRows(resId),
+        api.analyses.getRows(resId, { page: pageNum, page_size: 50 }),
       ]);
       setCurrentResult(resData);
-      setRows(rowsData.top_rows || []);
+      const topByIndex = new Map<number, any>(
+        (rowsData.top_rows || []).map((tr: any) => [tr.row_index, tr])
+      );
+      const mergedRows = (rowsData.rows && rowsData.rows.length > 0 ? rowsData.rows : rowsData.top_rows || []).map(
+        (r: any) => {
+          const topMatch = topByIndex.get(r.row_index);
+          return topMatch && !r.feature_attributions
+            ? { ...r, feature_attributions: topMatch.feature_attributions }
+            : r;
+        }
+      );
+      setRows(mergedRows);
+      setPage(rowsData.page || pageNum);
+      setTotalPages(rowsData.total_pages || 1);
+      setTotalRowCount(rowsData.total_rows || mergedRows.length);
       setSelectedAnalysisId(resId);
     } catch (err) {
       console.error('Failed to load analysis result:', err);
     }
   };
 
+  const visibleDatasets = selectedMachineId
+    ? datasets.filter((d) => d.machine_id === selectedMachineId)
+    : datasets;
+
+  const selectedDataset = datasets.find((d) => d.id === selectedDatasetId);
+  const activeVersionId = selectedDataset?.current_version_id || null;
+
+  const resetAcknowledgementState = useCallback(() => {
+    setAcknowledgedWarnings([]);
+    setLimitationAcknowledged(false);
+  }, []);
+
+  const evaluateCompatibility = useCallback(async (versionId: string) => {
+    const requestId = ++checkRequestCounterRef.current;
+    setAcknowledgedWarnings([]);
+    setLimitationAcknowledged(false);
+    setCompatibilityChecks([]);
+    setSelectedCheckId('');
+    setCompatibilityError(null);
+    setAnalysisError(null);
+    setIsCheckingCompatibility(true);
+
+    try {
+      const checks = await api.compatibility.runChecks(versionId);
+      if (checkRequestCounterRef.current !== requestId) return;
+
+      const list = Array.isArray(checks) ? checks : [];
+      const isEligible = (c: CompatibilityCheck) =>
+        (c.compatibility.status === 'COMPATIBLE' ||
+          c.compatibility.status === 'COMPATIBLE_WITH_WARNINGS') &&
+        c.applicability.level !== 'MOSTLY_OUTSIDE_REFERENCE_RANGE';
+
+      const defaultCheck =
+        list.find((c) => isEligible(c) && c.profile?.configuration === 'WITH_TYPE') ||
+        list.find((c) => isEligible(c)) ||
+        list[0];
+
+      setCompatibilityChecks(list);
+      setSelectedCheckId(defaultCheck?.id || '');
+      setAcknowledgedWarnings([]);
+      setLimitationAcknowledged(false);
+    } catch (err: any) {
+      if (checkRequestCounterRef.current !== requestId) return;
+      setCompatibilityChecks([]);
+      setSelectedCheckId('');
+      setCompatibilityError(
+        err?.message || 'Unable to verify dataset compatibility and warnings.'
+      );
+    } finally {
+      if (checkRequestCounterRef.current === requestId) {
+        setIsCheckingCompatibility(false);
+      }
+    }
+  }, []);
+
+  // Re-evaluate compatibility & reset acknowledgements whenever selected dataset version changes
+  useEffect(() => {
+    if (!activeVersionId) {
+      checkRequestCounterRef.current += 1;
+      setAcknowledgedWarnings([]);
+      setLimitationAcknowledged(false);
+      setCompatibilityChecks([]);
+      setSelectedCheckId('');
+      setCompatibilityError(null);
+      setIsCheckingCompatibility(false);
+      return;
+    }
+    evaluateCompatibility(activeVersionId);
+  }, [activeVersionId, evaluateCompatibility]);
+
+  const handleMachineChange = (newMachineId: string) => {
+    setSelectedMachineId(newMachineId);
+    resetAcknowledgementState();
+    setCompatibilityChecks([]);
+    setSelectedCheckId('');
+    setCompatibilityError(null);
+    setAnalysisError(null);
+
+    const matchingDatasets = newMachineId
+      ? datasets.filter((d) => d.machine_id === newMachineId)
+      : datasets;
+    setSelectedDatasetId(matchingDatasets[0]?.id || '');
+  };
+
+  const handleDatasetChange = (newDatasetId: string) => {
+    setSelectedDatasetId(newDatasetId);
+    resetAcknowledgementState();
+    setCompatibilityChecks([]);
+    setSelectedCheckId('');
+    setCompatibilityError(null);
+    setAnalysisError(null);
+  };
+
+  const handleCheckConfigChange = (newCheckId: string) => {
+    setSelectedCheckId(newCheckId);
+    resetAcknowledgementState();
+    setAnalysisError(null);
+  };
+
+  const selectedCheck = compatibilityChecks.find((c) => c.id === selectedCheckId) || null;
+
+  const isBlocked = Boolean(
+    selectedCheck &&
+      (selectedCheck.compatibility.status === 'INCOMPATIBLE' ||
+        selectedCheck.compatibility.status === 'UNSUPPORTED_FORMAT' ||
+        selectedCheck.compatibility.status === 'INSUFFICIENT_DATA' ||
+        selectedCheck.applicability.level === 'MOSTLY_OUTSIDE_REFERENCE_RANGE')
+  );
+
+  const requiredWarningCodes: string[] = selectedCheck?.requires_acknowledgement ?? [];
+  const missingWarningCodes = requiredWarningCodes.filter(
+    (code) => !acknowledgedWarnings.includes(code)
+  );
+  const allWarningsAcknowledged = missingWarningCodes.length === 0;
+
+  const limitationRequired = selectedCheck
+    ? selectedCheck.requires_limitation_acknowledgement !== false
+    : true;
+  const limitationSatisfied = !limitationRequired || limitationAcknowledged;
+
+  const canStartAnalysis = Boolean(
+    selectedDataset &&
+      activeVersionId &&
+      selectedCheck &&
+      !isCheckingCompatibility &&
+      !compatibilityError &&
+      !isBlocked &&
+      allWarningsAcknowledged &&
+      limitationSatisfied &&
+      !isAnalyzing
+  );
+
+  const toggleWarningAcknowledgement = (code: string) => {
+    setAnalysisError(null);
+    setAcknowledgedWarnings((prev) =>
+      prev.includes(code) ? prev.filter((c) => c !== code) : [...prev, code]
+    );
+  };
+
+  const formatProfileLabel = (check: CompatibilityCheck) => {
+    const cfg = check.profile?.configuration;
+    const base =
+      cfg === 'WITH_TYPE'
+        ? 'Failure Prediction Model (With Product Type L/M/H)'
+        : cfg === 'NO_TYPE'
+        ? 'Failure Prediction Model (Without Product Type)'
+        : `Prediction Model (${cfg || check.profile?.profile_id || 'Standard'})`;
+    const statusLabel = check.compatibility.status.replace(/_/g, ' ');
+    return `${base} — ${statusLabel}`;
+  };
+
   // Run Analysis Execution Workflow
   const handleRunAnalysis = async () => {
-    const activeDataset = datasets.find((d) => d.id === selectedDatasetId);
-    const versionId = activeDataset?.current_version_id || activeDataset?.id;
-    if (!activeDataset || !versionId) {
-      setAnalysisError('Please select a valid dataset with an uploaded version.');
+    if (!selectedDataset || !activeVersionId) {
+      setAnalysisError('Please select a dataset that has at least one uploaded CSV version.');
       return;
     }
 
+    if (!selectedCheck) {
+      setAnalysisError('Compatibility verification must complete before starting analysis.');
+      return;
+    }
+
+    if (isBlocked) {
+      const firstReason = selectedCheck.compatibility.reasons?.[0];
+      setAnalysisError(
+        firstReason
+          ? `${firstReason.message}${firstReason.remedy ? ` Remedy: ${firstReason.remedy}` : ''}`
+          : `Dataset compatibility check returned ${selectedCheck.compatibility.status}. Please map columns via the upload wizard.`
+      );
+      return;
+    }
+
+    if (!allWarningsAcknowledged || !limitationSatisfied) {
+      const missingParts: string[] = [];
+      if (missingWarningCodes.length > 0) {
+        missingParts.push(`acknowledge required warning(s): ${missingWarningCodes.join(', ')}`);
+      }
+      if (!limitationSatisfied) {
+        missingParts.push('acknowledge the model limitation statement');
+      }
+      setAnalysisError(`Cannot start analysis until you ${missingParts.join(' and ')}.`);
+      return;
+    }
+
+    const userSelectedWarnings = requiredWarningCodes.filter((code) =>
+      acknowledgedWarnings.includes(code)
+    );
+
     setIsAnalyzing(true);
     setAnalysisError(null);
-    setAnalysisProgress(15);
-    setAnalysisStepText('Validating sensor operating ranges...');
+    setAnalysisProgress(35);
+    setAnalysisStepText('Executing calibrated predictive model...');
 
     try {
-      // Step 1: Run Compatibility / Applicability Checks
-      const checks = await api.compatibility.runChecks(versionId);
-      const activeCheck = checks && checks.length > 0 ? checks[0] : null;
+      const runRes = await api.analyses.run(
+        selectedCheck.id,
+        userSelectedWarnings,
+        limitationAcknowledged
+      );
 
-      if (!activeCheck) {
-        throw new Error('Unable to generate compatibility verification for this dataset.');
+      let resultId = runRes.analysis_result_id;
+      if (!resultId && runRes.job_id) {
+        setAnalysisProgress(60);
+        setAnalysisStepText('Waiting for background analysis worker...');
+        const completedJob = await api.jobs.pollUntilComplete(runRes.job_id, (job) => {
+          if (job.progress_percent) {
+            setAnalysisProgress(Math.max(45, Math.min(90, job.progress_percent)));
+          }
+        });
+        resultId = completedJob.analysis_result_id;
       }
 
-      setAnalysisProgress(45);
-      setAnalysisStepText('Executing calibrated predictive model...');
+      setAnalysisProgress(85);
+      setAnalysisStepText('Loading prediction results and contributing factors...');
 
-      // Auto-acknowledge non-blocking warnings if any
-      const warningCodes = activeCheck.requires_acknowledgement || [];
-      const runRes = await api.analyses.run(activeCheck.id, warningCodes, true);
-
-      setAnalysisProgress(80);
-      setAnalysisStepText('Calculating primary risk factors...');
-
-      if (runRes.analysis_result_id) {
-        await loadAnalysisResult(runRes.analysis_result_id);
+      if (resultId) {
+        await loadAnalysisResult(resultId, 1);
         setAnalysisProgress(100);
         setAnalysisStepText('Analysis complete!');
         setTimeout(() => {
           setIsAnalyzing(false);
           setActiveStage('results');
-        }, 600);
+        }, 400);
       } else {
-        throw new Error('Analysis job was queued but did not produce a result ID immediately.');
+        throw new Error('Analysis job completed without producing a result ID.');
       }
     } catch (err: any) {
       console.error('Analysis execution error:', err);
-      setAnalysisError(err?.message || 'Analysis failed. Please ensure the dataset conforms to the physical schema.');
+      setAnalysisError(err?.message || 'Analysis failed. Please ensure columns are mapped and values are valid.');
       setIsAnalyzing(false);
     }
   };
-
-  const selectedDataset = datasets.find((d) => d.id === selectedDatasetId);
 
   // Extract factor contributions in plain English
   const getContributingFactors = (row: any) => {
@@ -311,37 +520,91 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
             </div>
           ) : (
             <div className="space-y-4">
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1.5">
-                  Select Operating Dataset
-                </label>
-                <select
-                  value={selectedDatasetId}
-                  onChange={(e) => setSelectedDatasetId(e.target.value)}
-                  className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2.5 text-xs text-slate-900 font-medium focus:outline-none focus:border-sky-500 focus:bg-white"
-                >
-                  {datasets.map((d) => (
-                    <option key={d.id} value={d.id}>
-                      {d.name} {d.machine_name ? `— Machine: ${d.machine_name}` : ''} ({new Date(d.created_at).toLocaleDateString()})
-                    </option>
-                  ))}
-                </select>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label htmlFor="analysis-machine-select" className="block text-xs font-bold text-slate-700 mb-1.5">
+                    Select Machine Asset
+                  </label>
+                  <select
+                    id="analysis-machine-select"
+                    aria-label="Select Machine Asset"
+                    value={selectedMachineId}
+                    onChange={(e) => handleMachineChange(e.target.value)}
+                    className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2.5 text-xs text-slate-900 font-medium focus:outline-none focus:border-sky-500 focus:bg-white"
+                  >
+                    <option value="">All Machines</option>
+                    {machines.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.name} ({m.asset_tag})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label htmlFor="analysis-dataset-select" className="block text-xs font-bold text-slate-700 mb-1.5">
+                    Select Operating Dataset
+                  </label>
+                  <select
+                    id="analysis-dataset-select"
+                    aria-label="Select Operating Dataset"
+                    value={selectedDatasetId}
+                    onChange={(e) => handleDatasetChange(e.target.value)}
+                    className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2.5 text-xs text-slate-900 font-medium focus:outline-none focus:border-sky-500 focus:bg-white"
+                  >
+                    {visibleDatasets.length === 0 ? (
+                      <option value="">No datasets for selected machine</option>
+                    ) : (
+                      visibleDatasets.map((d) => (
+                        <option key={d.id} value={d.id}>
+                          {d.name} {d.machine_name ? `— Machine: ${d.machine_name}` : ''} ({new Date(d.created_at).toLocaleDateString()})
+                        </option>
+                      ))
+                    )}
+                  </select>
+                </div>
               </div>
 
               {selectedDataset && (
                 <div className="p-4 bg-slate-50 border border-slate-200/90 rounded-xl space-y-3">
                   <div className="flex items-center justify-between">
                     <div className="flex items-center gap-2">
-                      <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+                      {!activeVersionId || isBlocked || compatibilityError ? (
+                        <AlertTriangle className="w-4 h-4 text-amber-600" />
+                      ) : (
+                        <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+                      )}
                       <span className="text-xs font-bold text-slate-900">Dataset Validation Summary</span>
                     </div>
-                    <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
-                      Ready for Analysis
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
+                        !activeVersionId || compatibilityError || isBlocked
+                          ? 'bg-rose-50 text-rose-700 border-rose-200'
+                          : isCheckingCompatibility
+                          ? 'bg-slate-100 text-slate-600 border-slate-200'
+                          : selectedCheck?.compatibility.status === 'COMPATIBLE_WITH_WARNINGS'
+                          ? 'bg-amber-50 text-amber-800 border-amber-200'
+                          : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                      }`}
+                    >
+                      {!activeVersionId
+                        ? 'No CSV Uploaded'
+                        : isCheckingCompatibility
+                        ? 'Checking Compatibility...'
+                        : compatibilityError
+                        ? 'Check Failed'
+                        : isBlocked
+                        ? 'Action Required'
+                        : selectedCheck?.compatibility.status === 'COMPATIBLE_WITH_WARNINGS'
+                        ? 'Warnings Require Review'
+                        : selectedCheck
+                        ? 'Compatible'
+                        : 'Pending Check'}
                     </span>
                   </div>
 
                   <p className="text-xs text-slate-600 leading-relaxed">
-                    Operating records for <span className="font-semibold text-slate-800">{selectedDataset.machine_name || 'Machine Asset'}</span> have been verified against physical compatibility gates.
+                    Operating records for <span className="font-semibold text-slate-800">{selectedDataset.machine_name || 'Machine Asset'}</span>. Warnings and model limitations must be reviewed and acknowledged before starting analysis.
                   </p>
 
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1 text-[11px]">
@@ -350,16 +613,30 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
                       <span className="font-semibold text-slate-800 truncate block">{selectedDataset.name}</span>
                     </div>
                     <div className="bg-white p-2.5 rounded-lg border border-slate-200">
-                      <span className="text-slate-400 block text-[10px]">Status</span>
-                      <span className="font-semibold text-emerald-700 block">Validated ✓</span>
+                      <span className="text-slate-400 block text-[10px]">Compatibility</span>
+                      <span className="font-semibold text-slate-800 block">
+                        {isCheckingCompatibility
+                          ? 'Checking...'
+                          : selectedCheck?.compatibility.status || (activeVersionId ? 'Pending' : 'No Upload')}
+                      </span>
                     </div>
                     <div className="bg-white p-2.5 rounded-lg border border-slate-200">
-                      <span className="text-slate-400 block text-[10px]">Features Checked</span>
-                      <span className="font-semibold text-slate-800 block">6 Core Parameters</span>
+                      <span className="text-slate-400 block text-[10px]">Records</span>
+                      <span className="font-semibold text-slate-800 block">
+                        {selectedDataset.latest_row_count !== undefined
+                          ? `${selectedDataset.latest_row_count.toLocaleString()} rows`
+                          : '6 Core Parameters'}
+                      </span>
                     </div>
                     <div className="bg-white p-2.5 rounded-lg border border-slate-200">
                       <span className="text-slate-400 block text-[10px]">Model Readiness</span>
-                      <span className="font-semibold text-sky-700 block">Calibrated Model Active</span>
+                      <span className="font-semibold text-sky-700 block">
+                        {selectedCheck?.profile?.configuration === 'WITH_TYPE'
+                          ? 'With Product Type'
+                          : selectedCheck?.profile?.configuration === 'NO_TYPE'
+                          ? 'Without Product Type'
+                          : 'Calibrated Model Active'}
+                      </span>
                     </div>
                   </div>
                 </div>
@@ -368,7 +645,8 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
               <div className="flex justify-end pt-2">
                 <button
                   onClick={() => setActiveStage('analyze')}
-                  className="bg-sky-600 hover:bg-sky-700 text-white font-semibold px-5 py-2.5 rounded-xl text-xs transition-colors flex items-center gap-2 shadow-xs"
+                  disabled={!selectedDataset}
+                  className="bg-sky-600 hover:bg-sky-700 disabled:opacity-40 disabled:cursor-not-allowed text-white font-semibold px-5 py-2.5 rounded-xl text-xs transition-colors flex items-center gap-2 shadow-xs"
                 >
                   Continue to Analyze <ArrowRight className="w-3.5 h-3.5" />
                 </button>
@@ -414,45 +692,324 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
               <span className="text-[11px] font-mono text-slate-400 block">{analysisProgress}% Complete</span>
             </div>
           ) : (
-            /* Ready to Run State */
-            <div className="p-6 bg-slate-50/70 border border-slate-200 rounded-2xl space-y-5 text-center max-w-lg mx-auto">
-              <div className="w-12 h-12 rounded-2xl bg-sky-100 text-sky-700 flex items-center justify-center mx-auto">
-                <Play className="w-6 h-6 fill-sky-700" />
-              </div>
-              <div className="space-y-1">
-                <h3 className="text-base font-bold text-slate-900">
-                  Ready to Analyze {selectedDataset?.name || 'Dataset'}
-                </h3>
-                <p className="text-xs text-slate-500 max-w-sm mx-auto leading-relaxed">
-                  Click the button below to run the analysis. The system will compute estimated failure risks across all rows and identify primary contributing factors.
-                </p>
-              </div>
-
-              <button
-                onClick={handleRunAnalysis}
-                className="w-full sm:w-auto bg-sky-600 hover:bg-sky-700 text-white font-semibold px-8 py-3 rounded-xl text-sm transition-all shadow-sm flex items-center justify-center gap-2 mx-auto hover:shadow-md"
-              >
-                <Play className="w-4 h-4 fill-white" />
-                Run Analysis Now
-              </button>
-
-              {currentResult && (
-                <div className="pt-2 border-t border-slate-200">
+            /* Pre-Execution Review, Explicit Acknowledgements, and Start Control */
+            <div className="space-y-5 max-w-3xl mx-auto">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 bg-slate-50 border border-slate-200 rounded-xl">
+                <div>
+                  <div className="text-xs font-bold text-slate-900">
+                    Dataset: {selectedDataset?.name || 'No dataset selected'}
+                  </div>
+                  <div className="text-[11px] text-slate-500 mt-0.5">
+                    Machine: {selectedDataset?.machine_name || 'Unassigned'}
+                  </div>
+                </div>
+                {activeVersionId && (
                   <button
-                    onClick={() => setActiveStage('results')}
-                    className="text-xs font-semibold text-slate-600 hover:text-slate-900 flex items-center justify-center gap-1 mx-auto"
+                    type="button"
+                    onClick={() => evaluateCompatibility(activeVersionId)}
+                    disabled={isCheckingCompatibility}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-50 text-xs font-semibold text-slate-700 transition-colors"
                   >
-                    View Previous Results <ArrowRight className="w-3.5 h-3.5" />
+                    <RefreshCw className={`w-3.5 h-3.5 ${isCheckingCompatibility ? 'animate-spin' : ''}`} />
+                    {isCheckingCompatibility ? 'Checking Compatibility...' : 'Re-check Compatibility'}
                   </button>
+                )}
+              </div>
+
+              {!activeVersionId && (
+                <div className="p-4 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900 flex items-start gap-2.5">
+                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                  <div>
+                    <div className="font-bold">No CSV Version Uploaded</div>
+                    <p className="mt-0.5">
+                      Please upload and map a CSV dataset version before running analysis.
+                    </p>
+                  </div>
                 </div>
               )}
+
+              {compatibilityError && (
+                <div className="p-4 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-800 flex items-start gap-2.5">
+                  <XCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                  <div>
+                    <div className="font-bold">Compatibility Verification Failed</div>
+                    <p className="mt-0.5">{compatibilityError}</p>
+                  </div>
+                </div>
+              )}
+
+              {isCheckingCompatibility && (
+                <div className="p-6 bg-slate-50 border border-slate-200 rounded-xl text-center space-y-2">
+                  <Activity className="w-5 h-5 text-sky-600 animate-spin mx-auto" />
+                  <p className="text-xs font-medium text-slate-600">
+                    Evaluating dataset compatibility, operational range applicability, and warnings...
+                  </p>
+                </div>
+              )}
+
+              {!isCheckingCompatibility && selectedCheck && (
+                <>
+                  {/* Analysis Configuration / Model Selector */}
+                  <div>
+                    <label htmlFor="analysis-config-select" className="block text-xs font-bold text-slate-700 mb-1.5">
+                      Model & Analysis Configuration
+                    </label>
+                    <select
+                      id="analysis-config-select"
+                      aria-label="Model & Analysis Configuration"
+                      value={selectedCheck.id}
+                      onChange={(e) => handleCheckConfigChange(e.target.value)}
+                      className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2.5 text-xs text-slate-900 font-medium focus:outline-none focus:border-sky-500 focus:bg-white"
+                    >
+                      {compatibilityChecks.map((chk) => (
+                        <option key={chk.id} value={chk.id}>
+                          {formatProfileLabel(chk)}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {/* Compatibility & Operational Range Highlights */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                    <div className="bg-slate-50 p-3.5 rounded-xl border border-slate-200">
+                      <span className="text-slate-500 uppercase font-semibold text-[10px] tracking-wider">
+                        Format & Column Compatibility
+                      </span>
+                      <div className="text-sm font-bold text-slate-900 mt-1 flex items-center gap-1.5">
+                        {selectedCheck.compatibility.status === 'COMPATIBLE' ||
+                        selectedCheck.compatibility.status === 'COMPATIBLE_WITH_WARNINGS' ? (
+                          <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                        ) : (
+                          <XCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                        )}
+                        <span>{selectedCheck.compatibility.status}</span>
+                      </div>
+                    </div>
+
+                    <div className="bg-slate-50 p-3.5 rounded-xl border border-slate-200">
+                      <span className="text-slate-500 uppercase font-semibold text-[10px] tracking-wider">
+                        Operational Range Applicability
+                      </span>
+                      <div className="text-sm font-bold text-slate-900 mt-1">
+                        {selectedCheck.applicability.level}
+                      </div>
+                      {typeof selectedCheck.applicability.flagged_row_fraction === 'number' &&
+                        selectedCheck.applicability.flagged_row_fraction > 0 && (
+                          <span className="text-[11px] text-amber-700 mt-0.5 block">
+                            {(selectedCheck.applicability.flagged_row_fraction * 100).toFixed(1)}% of rows lie outside the reference range
+                          </span>
+                        )}
+                    </div>
+                  </div>
+
+                  {/* Compatibility Findings & Remedies */}
+                  {selectedCheck.compatibility.reasons &&
+                    selectedCheck.compatibility.reasons.length > 0 && (
+                      <div className="space-y-2">
+                        <h3 className="text-xs font-bold text-slate-800 uppercase tracking-wider">
+                          Compatibility Findings & Warnings
+                        </h3>
+                        <div className="space-y-2 max-h-48 overflow-y-auto pr-1">
+                          {selectedCheck.compatibility.reasons.map((r, i) => (
+                            <div
+                              key={`${r.code}-${i}`}
+                              className={`p-3 rounded-lg border text-xs space-y-1 ${
+                                r.severity === 'ERROR'
+                                  ? 'bg-rose-50 border-rose-200 text-rose-800'
+                                  : 'bg-amber-50 border-amber-200 text-amber-900'
+                              }`}
+                            >
+                              <div className="font-semibold flex items-center justify-between gap-2">
+                                <span>
+                                  [{r.code}] {r.message}
+                                </span>
+                                <span className="font-mono text-[10px] uppercase px-1.5 py-0.5 rounded bg-white border border-current font-bold shrink-0">
+                                  {r.severity}
+                                </span>
+                              </div>
+                              {r.remedy && (
+                                <div className="text-slate-700 text-[11px]">
+                                  <strong className="text-slate-900">Remedy:</strong> {r.remedy}
+                                </div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                  {isBlocked && (
+                    <div className="p-4 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-800 flex items-start gap-2.5">
+                      <XCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                      <div>
+                        <div className="font-bold">Analysis Blocked by Compatibility Gate</div>
+                        <p className="mt-0.5">
+                          Resolve the compatibility or operating-range issues listed above (or select another eligible configuration) before starting analysis.
+                        </p>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Explicit Required Warning Acknowledgements */}
+                  {!isBlocked && requiredWarningCodes.length > 0 && (
+                    <div className="p-4 bg-amber-50/70 border border-amber-200 rounded-xl space-y-2.5">
+                      <div className="text-xs font-bold text-amber-900 uppercase tracking-wider flex items-center gap-1.5">
+                        <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                        <span>Required Warning Acknowledgements</span>
+                      </div>
+                      <div className="space-y-2">
+                        {requiredWarningCodes.map((code) => {
+                          const matchingReason = selectedCheck.compatibility.reasons?.find(
+                            (r) => r.code === code
+                          );
+                          const isChecked = acknowledgedWarnings.includes(code);
+                          return (
+                            <label
+                              key={code}
+                              className="flex items-start gap-2.5 text-xs text-slate-800 cursor-pointer p-2 rounded-lg bg-white/80 border border-amber-200/80 hover:border-amber-400"
+                            >
+                              <input
+                                type="checkbox"
+                                checked={isChecked}
+                                onChange={() => toggleWarningAcknowledgement(code)}
+                                aria-label={`Acknowledge warning ${code}`}
+                                className="mt-0.5 rounded border-slate-300 text-sky-600 focus:ring-sky-500"
+                              />
+                              <div className="space-y-0.5">
+                                <span className="font-semibold text-slate-900 block">
+                                  I acknowledge warning <span className="font-mono">{code}</span> and accept its operational implications.
+                                </span>
+                                {matchingReason?.message && (
+                                  <span className="text-[11px] text-slate-600 block">
+                                    {matchingReason.message}
+                                  </span>
+                                )}
+                              </div>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Explicit Model Limitations Acknowledgement */}
+                  {!isBlocked && (
+                    <div className="p-4 bg-amber-50 border border-amber-200 rounded-xl space-y-2.5">
+                      <div className="text-xs font-bold text-amber-900 uppercase tracking-wider flex items-center gap-1.5">
+                        <ShieldCheck className="w-4 h-4 text-amber-700 shrink-0" />
+                        <span>Mandatory Model Limitations & Scope Disclosure</span>
+                      </div>
+                      <p className="text-xs text-amber-900 leading-relaxed font-medium">
+                        {selectedCheck.reliability?.statement ||
+                          'Reference-dataset-trained model; not validated on your equipment.'}{' '}
+                        This is a reference-dataset-trained model. It has not been validated on your equipment. Results are advisory.
+                      </p>
+                      {(selectedCheck.applicability?.domain_note ||
+                        selectedCheck.applicability?.disclaimer) && (
+                        <p className="text-[11px] text-amber-800 leading-relaxed">
+                          {[selectedCheck.applicability?.domain_note, selectedCheck.applicability?.disclaimer]
+                            .filter(Boolean)
+                            .join(' ')}
+                        </p>
+                      )}
+                      {limitationRequired && (
+                        <label className="flex items-start gap-2.5 text-xs text-slate-800 cursor-pointer pt-1">
+                          <input
+                            type="checkbox"
+                            checked={limitationAcknowledged}
+                            onChange={(e) => {
+                              setAnalysisError(null);
+                              setLimitationAcknowledged(e.target.checked);
+                            }}
+                            aria-label="Acknowledge model limitations"
+                            className="mt-0.5 rounded border-slate-300 text-sky-600 focus:ring-sky-500"
+                          />
+                          <span className="font-semibold text-amber-950">
+                            I have read, understand, and explicitly acknowledge these model limitations.
+                          </span>
+                        </label>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Validation Status Message for Pending Acknowledgements */}
+                  {!isBlocked && (!allWarningsAcknowledged || !limitationSatisfied) && (
+                    <div
+                      role="status"
+                      data-testid="acknowledgement-validation-message"
+                      className="p-3.5 bg-amber-50/90 border border-amber-300 rounded-xl text-xs text-amber-950 space-y-1"
+                    >
+                      <div className="font-bold">
+                        Complete all required acknowledgements before starting analysis:
+                      </div>
+                      <ul className="list-disc pl-5 space-y-0.5 text-[11px]">
+                        {missingWarningCodes.map((code) => (
+                          <li key={code}>
+                            Pending warning acknowledgement: <span className="font-mono font-semibold">{code}</span>
+                          </li>
+                        ))}
+                        {!limitationSatisfied && (
+                          <li>Pending acknowledgement: Model limitations disclosure</li>
+                        )}
+                      </ul>
+                    </div>
+                  )}
+
+                  {!isBlocked && allWarningsAcknowledged && limitationSatisfied && (
+                    <div
+                      role="status"
+                      className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl text-xs text-emerald-800 flex items-center gap-2 font-medium"
+                    >
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                      <span>All required warnings and model limitations acknowledged. Ready to start analysis.</span>
+                    </div>
+                  )}
+                </>
+              )}
+
+              {/* Execution Action Footer */}
+              <div className="p-5 bg-slate-50/70 border border-slate-200 rounded-2xl flex flex-col sm:flex-row items-center justify-between gap-4">
+                <div className="text-left space-y-0.5">
+                  <h3 className="text-sm font-bold text-slate-900">
+                    {selectedDataset?.name || 'Dataset'}
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Computes calibrated failure risk estimates and primary contributing factors across all rows.
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-3 w-full sm:w-auto justify-end">
+                  {currentResult && (
+                    <button
+                      type="button"
+                      onClick={() => setActiveStage('results')}
+                      className="text-xs font-semibold text-slate-600 hover:text-slate-900 flex items-center gap-1"
+                    >
+                      View Previous Results <ArrowRight className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={handleRunAnalysis}
+                    disabled={!canStartAnalysis}
+                    className="bg-sky-600 hover:bg-sky-700 disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed text-white font-semibold px-6 py-2.5 rounded-xl text-xs transition-all shadow-sm flex items-center justify-center gap-2"
+                  >
+                    <Play className="w-4 h-4 fill-current" />
+                    Start Analysis
+                  </button>
+                </div>
+              </div>
             </div>
           )}
         </div>
       )}
 
       {/* 4. STEP 3: RESULTS */}
-      {activeStage === 'results' && currentResult && (
+      {activeStage === 'results' && currentResult && (() => {
+        const tau = currentResult.summary?.threshold_used ?? 0.01;
+        const highPct = (tau * 100).toFixed(1);
+        const medPct = (tau * 50).toFixed(1);
+        return (
         <div className="space-y-6">
           {/* Executive Risk Cards */}
           <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
@@ -465,7 +1022,7 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
             </div>
 
             <div className="bg-white border border-rose-200/90 rounded-2xl p-5 shadow-xs bg-rose-50/20">
-              <span className="text-[10px] font-bold uppercase tracking-wider text-rose-600 block">High Risk (p ≥ 1.0%)</span>
+              <span className="text-[10px] font-bold uppercase tracking-wider text-rose-600 block">High Risk (p ≥ {highPct}%)</span>
               <div className="text-2xl font-bold text-rose-700 mt-1">
                 {(currentResult.summary?.risk_distribution?.HIGH ?? 0).toLocaleString()}
               </div>
@@ -473,7 +1030,7 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
             </div>
 
             <div className="bg-white border border-amber-200/90 rounded-2xl p-5 shadow-xs bg-amber-50/20">
-              <span className="text-[10px] font-bold uppercase tracking-wider text-amber-700 block">Medium Risk (0.5% - 1.0%)</span>
+              <span className="text-[10px] font-bold uppercase tracking-wider text-amber-700 block">Medium Risk ({medPct}% - {highPct}%)</span>
               <div className="text-2xl font-bold text-amber-800 mt-1">
                 {(currentResult.summary?.risk_distribution?.MEDIUM ?? 0).toLocaleString()}
               </div>
@@ -481,7 +1038,7 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
             </div>
 
             <div className="bg-white border border-emerald-200/90 rounded-2xl p-5 shadow-xs bg-emerald-50/20">
-              <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-700 block">Low Risk (&lt; 0.5%)</span>
+              <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-700 block">Low Risk (&lt; {medPct}%)</span>
               <div className="text-2xl font-bold text-emerald-800 mt-1">
                 {(currentResult.summary?.risk_distribution?.LOW ?? 0).toLocaleString()}
               </div>
@@ -495,7 +1052,7 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
             <div className="space-y-0.5">
               <span className="font-bold">Operational Guidance:</span>
               <p className="text-sky-800 leading-relaxed">
-                Risk categories reflect cost-optimized decision threshold bands calibrated to an asymmetric 10:1 false negative cost penalty ($C_{'FN'}=10, C_{'FP'}=1$). Estimated probabilities are advisory indicators with no implied time horizon.
+                Risk categories reflect cost-optimized decision threshold bands calibrated to an asymmetric 50:1 missed-failure to false-alarm cost ratio. Estimated probabilities are advisory indicators with no implied time horizon.
               </p>
             </div>
           </div>
@@ -529,9 +1086,9 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
                   className="bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1 text-xs text-slate-800 font-medium focus:outline-none focus:border-sky-500"
                 >
                   <option value="ALL">All Risk Bands</option>
-                  <option value="HIGH">High Risk (≥ 1.0%)</option>
-                  <option value="MEDIUM">Medium Risk (0.5%-1.0%)</option>
-                  <option value="LOW">Low Risk (&lt; 0.5%)</option>
+                  <option value="HIGH">High Risk (≥ {highPct}%)</option>
+                  <option value="MEDIUM">Medium Risk ({medPct}%-{highPct}%)</option>
+                  <option value="LOW">Low Risk (&lt; {medPct}%)</option>
                 </select>
               </div>
             </div>
@@ -609,6 +1166,28 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
                 </tbody>
               </table>
             </div>
+
+            <div className="flex items-center justify-between px-4 py-3 border-t border-slate-100 bg-slate-50/50 text-xs text-slate-600">
+              <span>
+                Page {page} of {totalPages} ({totalRowCount.toLocaleString()} total records)
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  disabled={page <= 1}
+                  onClick={() => selectedAnalysisId && loadAnalysisResult(selectedAnalysisId, page - 1)}
+                  className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-40 text-xs font-medium"
+                >
+                  Previous
+                </button>
+                <button
+                  disabled={page >= totalPages}
+                  onClick={() => selectedAnalysisId && loadAnalysisResult(selectedAnalysisId, page + 1)}
+                  className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-40 text-xs font-medium"
+                >
+                  Next
+                </button>
+              </div>
+            </div>
           </div>
 
           {/* 5. Progressive Disclosure: Expandable "Technical Details" */}
@@ -643,8 +1222,8 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
 
                   <div className="p-3.5 bg-white rounded-xl border border-slate-200">
                     <span className="text-[10px] uppercase font-bold text-slate-400 block">Calibrated Decision Threshold</span>
-                    <div className="font-bold text-slate-900 mt-1">High Risk: ≥ 1.0% Probability</div>
-                    <span className="text-[11px] text-slate-500">Optimized for 10:1 false-negative cost balance</span>
+                    <div className="font-bold text-slate-900 mt-1">High Risk: ≥ {highPct}% Probability</div>
+                    <span className="text-[11px] text-slate-500">Optimized for 50:1 false-negative cost balance</span>
                   </div>
 
                   <div className="p-3.5 bg-white rounded-xl border border-slate-200">
@@ -661,7 +1240,8 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
             )}
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {/* 6. Factor Inspection Modal */}
       {selectedRowForFactors && (

@@ -2,7 +2,7 @@
  * API Client for INDUSTRIA AI Backend
  */
 
-import { supabase, isSupabaseConfigured, initSupabaseClient } from './utils/supabase/client';
+import { supabase, isSupabaseConfigured, initSupabaseClient, getSupabaseClient } from './utils/supabase/client';
 
 // .env.example documents VITE_API_BASE_URL, but it was never read; default keeps the dev proxy / nginx setup working
 const BASE_URL: string = (import.meta.env.VITE_API_BASE_URL as string | undefined) || '/api/v1';
@@ -29,14 +29,34 @@ export interface AuthModeConfig {
 export interface Job {
   id: string;
   job_type: string;
-  status: 'QUEUED' | 'RUNNING' | 'SUCCEEDED' | 'FAILED' | 'RETRY_WAIT';
+  status: 'QUEUED' | 'RUNNING' | 'SUCCEEDED' | 'FAILED' | 'RETRY_WAIT' | 'CANCELLED';
   progress_percent: number;
   current_step: string;
   attempt?: number;
   error_code?: string;
   user_message?: string;
+  analysis_result_id?: string | null;
   created_at: string;
   finished_at?: string;
+}
+
+export interface OrgUser {
+  id: string;
+  email: string;
+  full_name: string;
+  role: 'ORG_ADMIN' | 'ENGINEER' | 'ANALYST' | 'VIEWER' | string;
+  is_active: boolean;
+  created_at: string;
+}
+
+export interface OrganisationDetails {
+  id: string;
+  name: string;
+  slug: string;
+  status: string;
+  timezone: string;
+  settings: Record<string, any>;
+  created_at?: string;
 }
 
 export interface ModelEvaluationItem {
@@ -57,6 +77,8 @@ export interface ModelInfo {
   algorithm: string;
   stage: string;
   training_domain: string;
+  optimal_threshold?: number;
+  cost_ratio?: number;
   reference_evaluations: ModelEvaluationItem[];
   customer_specific_validation: any;
   model_card_uri?: string;
@@ -68,7 +90,10 @@ export interface DatasetItem {
   name: string;
   dataset_type: string;
   created_at: string;
-  current_version_id?: string;
+  versions_count?: number;
+  current_version_id?: string | null;
+  latest_status?: string;
+  latest_row_count?: number;
 }
 
 export interface Machine {
@@ -175,49 +200,68 @@ function getAuthHeader(): Record<string, string> {
 
 // Authentication Provider Coordination
 let activeAuthProvider: 'supabase' | 'local' | null = null;
+let cachedAuthConfig: AuthModeConfig | null = null;
 let authConfigInFlight: Promise<AuthModeConfig> | null = null;
+
+function applyAuthConfig(cfg: AuthModeConfig): 'supabase' | 'local' {
+  if (cfg.auth_provider === 'supabase') {
+    if (!isSupabaseConfigured() && cfg.supabase_url && cfg.supabase_anon_key) {
+      initSupabaseClient(cfg.supabase_url, cfg.supabase_anon_key);
+    }
+    if (isSupabaseConfigured() && getSupabaseClient()) {
+      activeAuthProvider = 'supabase';
+    } else {
+      console.warn(
+        'INDUSTRIA AI Auth: Backend requested Supabase auth, but valid Supabase client credentials were not found. Falling back to local auth.'
+      );
+      activeAuthProvider = 'local';
+    }
+  } else {
+    activeAuthProvider = 'local';
+  }
+  return activeAuthProvider;
+}
+
+export function resetAuthConfigCache(): void {
+  activeAuthProvider = null;
+  cachedAuthConfig = null;
+  authConfigInFlight = null;
+}
+
+async function fetchAuthConfigOnce(forceRefresh = false): Promise<AuthModeConfig> {
+  if (!forceRefresh && cachedAuthConfig) {
+    return cachedAuthConfig;
+  }
+  if (!authConfigInFlight) {
+    authConfigInFlight = (async () => {
+      const res = await fetch(`${BASE_URL}/auth/config`);
+      if (!res.ok) {
+        const errorJson = await res.json().catch(() => ({ error: { message: res.statusText } }));
+        throw errorJson.error || { message: res.statusText, status: res.status };
+      }
+      const cfg: AuthModeConfig = await res.json();
+      applyAuthConfig(cfg);
+      cachedAuthConfig = cfg;
+      return cfg;
+    })().finally(() => {
+      authConfigInFlight = null;
+    });
+  }
+  return authConfigInFlight;
+}
 
 export async function getEffectiveAuthProvider(): Promise<'supabase' | 'local'> {
   if (activeAuthProvider !== null) {
     return activeAuthProvider;
   }
-  if (!authConfigInFlight) {
-    authConfigInFlight = (async () => {
-      try {
-        const res = await fetch(`${BASE_URL}/auth/config`);
-        if (res.ok) {
-          const cfg: AuthModeConfig = await res.json();
-          if (cfg.auth_provider === 'supabase') {
-            if (!isSupabaseConfigured() && cfg.supabase_url && cfg.supabase_anon_key) {
-              initSupabaseClient(cfg.supabase_url, cfg.supabase_anon_key);
-            }
-            if (isSupabaseConfigured()) {
-              activeAuthProvider = 'supabase';
-            } else {
-              console.warn(
-                'INDUSTRIA AI Auth: Backend requested Supabase auth, but valid Supabase client credentials were not found. Falling back to local auth.'
-              );
-              activeAuthProvider = 'local';
-            }
-          } else {
-            activeAuthProvider = 'local';
-          }
-          return cfg;
-        }
-      } catch (e) {
-        console.warn('Could not reach backend /auth/config, falling back to local/env auth detection:', e);
-      }
-      activeAuthProvider = isSupabaseConfigured() ? 'supabase' : 'local';
-      return {
-        auth_provider: activeAuthProvider,
-        multi_org_enabled: false,
-      };
-    })().finally(() => {
-      authConfigInFlight = null;
-    });
+  try {
+    await fetchAuthConfigOnce();
+    return activeAuthProvider || (isSupabaseConfigured() ? 'supabase' : 'local');
+  } catch (e) {
+    console.warn('Could not reach backend /auth/config, falling back to local/env auth detection:', e);
+    activeAuthProvider = isSupabaseConfigured() ? 'supabase' : 'local';
+    return activeAuthProvider;
   }
-  await authConfigInFlight;
-  return activeAuthProvider || (isSupabaseConfigured() ? 'supabase' : 'local');
 }
 
 // Access tokens live 15 minutes (backend ACCESS_TOKEN_EXPIRE_MINUTES). Share one in-flight refresh.
@@ -228,8 +272,9 @@ async function refreshAccessToken(): Promise<boolean> {
     refreshInFlight = (async () => {
       try {
         const provider = await getEffectiveAuthProvider();
-        if (provider === 'supabase' && supabase) {
-          const { data, error } = await supabase.auth.refreshSession();
+        const sb = getSupabaseClient();
+        if (provider === 'supabase' && sb) {
+          const { data, error } = await sb.auth.refreshSession();
           if (error || !data.session) {
             localStorage.removeItem('access_token');
             localStorage.removeItem('refresh_token');
@@ -289,8 +334,10 @@ export async function request<T>(endpoint: string, options: RequestInit = {}): P
 
   const res = await authedFetch(url, { ...options, headers });
   if (!res.ok) {
-    const errorJson = await res.json().catch(() => ({ error: { message: res.statusText } }));
-    throw errorJson.error || { message: res.statusText, status: res.status };
+    const errorJson = await res.json().catch(() => ({
+      error: { message: res.statusText || `HTTP ${res.status}`, status: res.status },
+    }));
+    throw errorJson.error || { message: res.statusText || `HTTP ${res.status}`, status: res.status };
   }
   return res.json();
 }
@@ -298,23 +345,15 @@ export async function request<T>(endpoint: string, options: RequestInit = {}): P
 // Authentication API
 export const api = {
   auth: {
-    getConfig: async () => {
-      const cfg = await request<AuthModeConfig>('/auth/config');
-      if (cfg.auth_provider === 'supabase') {
-        if (!isSupabaseConfigured() && cfg.supabase_url && cfg.supabase_anon_key) {
-          initSupabaseClient(cfg.supabase_url, cfg.supabase_anon_key);
-        }
-        activeAuthProvider = isSupabaseConfigured() ? 'supabase' : 'local';
-      } else {
-        activeAuthProvider = 'local';
-      }
-      return cfg;
+    getConfig: async (forceRefresh = false) => {
+      return fetchAuthConfigOnce(forceRefresh);
     },
     getProvider: () => activeAuthProvider || (isSupabaseConfigured() ? 'supabase' : 'local'),
     register: async (data: { organisation_name: string; email: string; full_name: string; password: string }): Promise<{ message?: string; user?: any }> => {
       const provider = await getEffectiveAuthProvider();
-      if (provider === 'supabase' && supabase) {
-        const { data: sbData, error: sbError } = await supabase.auth.signUp({
+      const sb = getSupabaseClient();
+      if (provider === 'supabase' && sb) {
+        const { data: sbData, error: sbError } = await sb.auth.signUp({
           email: data.email,
           password: data.password,
           options: {
@@ -342,8 +381,9 @@ export const api = {
     },
     login: async (credentials: { email: string; password: string }) => {
       const provider = await getEffectiveAuthProvider();
-      if (provider === 'supabase' && supabase) {
-        const { data: sbData, error: sbError } = await supabase.auth.signInWithPassword({
+      const sb = getSupabaseClient();
+      if (provider === 'supabase' && sb) {
+        const { data: sbData, error: sbError } = await sb.auth.signInWithPassword({
           email: credentials.email,
           password: credentials.password,
         });
@@ -366,8 +406,9 @@ export const api = {
     getMe: () => request<User>('/users/me'),
     logout: async () => {
       const provider = await getEffectiveAuthProvider();
-      if (provider === 'supabase' && supabase) {
-        await supabase.auth.signOut().catch(() => undefined);
+      const sb = getSupabaseClient();
+      if (provider === 'supabase' && sb) {
+        await sb.auth.signOut().catch(() => undefined);
       }
       const refreshToken = localStorage.getItem('refresh_token');
       if (refreshToken && provider === 'local') {
@@ -382,9 +423,10 @@ export const api = {
     },
     forgotPassword: async (email: string) => {
       const provider = await getEffectiveAuthProvider();
-      if (provider === 'supabase' && supabase) {
+      const sb = getSupabaseClient();
+      if (provider === 'supabase' && sb) {
         const redirectTo = `${window.location.origin}/?reset_token=supabase`;
-        const { error } = await supabase.auth.resetPasswordForEmail(email, {
+        const { error } = await sb.auth.resetPasswordForEmail(email, {
           redirectTo,
         });
         if (error) {
@@ -431,8 +473,9 @@ export const api = {
       request<{ valid: boolean; message?: string }>(`/auth/verify-reset-token?token=${encodeURIComponent(token)}`),
     resetPassword: async (token: string, newPassword: string) => {
       const provider = await getEffectiveAuthProvider();
-      if (provider === 'supabase' && supabase && token === 'supabase') {
-        const { error } = await supabase.auth.updateUser({ password: newPassword });
+      const sb = getSupabaseClient();
+      if (provider === 'supabase' && sb && token === 'supabase') {
+        const { error } = await sb.auth.updateUser({ password: newPassword });
         if (error) {
           throw { message: error.message };
         }
@@ -556,6 +599,44 @@ export const api = {
   jobs: {
     list: () => request<Job[]>('/jobs'),
     get: (id: string) => request<Job>(`/jobs/${id}`),
+    pollUntilComplete: async (
+      id: string,
+      onProgress?: (job: Job) => void,
+      timeoutMs = 120000,
+      intervalMs = 1000
+    ): Promise<Job> => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        const job = await request<Job>(`/jobs/${id}`);
+        if (onProgress) onProgress(job);
+        if (job.status === 'SUCCEEDED') return job;
+        if (job.status === 'FAILED' || job.status === 'CANCELLED') {
+          throw {
+            code: job.error_code || 'JOB_FAILED',
+            message: job.user_message || `Analysis job failed (${job.status}).`,
+          };
+        }
+        await new Promise((resolve) => setTimeout(resolve, intervalMs));
+      }
+      throw { code: 'JOB_TIMEOUT', message: 'Analysis job timed out while waiting for background worker.' };
+    },
+  },
+
+  users: {
+    list: () => request<OrgUser[]>('/users'),
+    create: (data: { email: string; full_name: string; role: string; password?: string }) =>
+      request<OrgUser>('/users', { method: 'POST', body: JSON.stringify(data) }),
+    update: (id: string, data: { role?: string; is_active?: boolean }) =>
+      request<{ message: string; user: OrgUser }>(`/users/${id}`, {
+        method: 'PATCH',
+        body: JSON.stringify(data),
+      }),
+    getOrganisation: () => request<OrganisationDetails>('/organisation'),
+    updateOrganisation: (data: { name?: string; timezone?: string; settings?: Record<string, any> }) =>
+      request<{ message: string; organisation: OrganisationDetails }>('/organisation', {
+        method: 'PATCH',
+        body: JSON.stringify(data),
+      }),
   },
 };
 

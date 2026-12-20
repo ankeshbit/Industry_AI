@@ -428,3 +428,120 @@ def test_10_html_injection_escaped_and_unsafe_url_rejected():
     assert validate_reset_url("data:text/html,<script>alert(1)</script>") is False
     assert validate_reset_url("ftp://app.industria-ai.com") is False
     assert validate_reset_url("not-a-url") is False
+
+
+# ==============================================================================
+# 11. Logout refresh-token hash verification, idempotency & session isolation
+# ==============================================================================
+def test_11_logout_requires_valid_token_secret_and_isolates_sessions(client, tenant_fixture, db_session):
+    """
+    Attack Scenario 11:
+    - Token identifier alone (without matching secret) cannot revoke another session.
+    - Malformed, unknown, expired, and already-revoked tokens behave safely and idempotently.
+    - Valid logout revokes only that session without invalidating unrelated sessions of the same user.
+    """
+    user = tenant_fixture["user"]
+
+    # Create two independent sessions for the same user
+    login_1 = client.post("/api/v1/auth/login", json={
+        "email": user.email,
+        "password": "SuperSecretPassword123!"
+    })
+    login_2 = client.post("/api/v1/auth/login", json={
+        "email": user.email,
+        "password": "SuperSecretPassword123!"
+    })
+    assert login_1.status_code == 200
+    assert login_2.status_code == 200
+
+    refresh_1 = login_1.json()["refresh_token"]
+    refresh_2 = login_2.json()["refresh_token"]
+    access_2 = login_2.json()["access_token"]
+    rf1_id, _ = refresh_1.split(":", 1)
+    rf2_id, _ = refresh_2.split(":", 1)
+
+    # 1. Attacker attempts to revoke session 1 using rf1_id with wrong/missing secrets
+    for forged in (f"{rf1_id}:wrong-secret", f"{rf1_id}:", rf1_id, "malformed", "", "unknown-id:secret"):
+        resp = client.post("/api/v1/auth/logout", json={"refresh_token": forged})
+        assert resp.status_code == 200
+        assert resp.json()["message"] == "Logged out successfully."
+
+    db_session.expire_all()
+    rf1_row = db_session.query(RefreshToken).filter(RefreshToken.id == rf1_id).first()
+    assert rf1_row is not None
+    assert rf1_row.revoked_at is None
+
+    # 2. Valid logout of session 1 revokes rf1_row ONLY
+    logout_resp = client.post("/api/v1/auth/logout", json={"refresh_token": refresh_1})
+    assert logout_resp.status_code == 200
+    assert logout_resp.json()["message"] == "Logged out successfully."
+
+    db_session.expire_all()
+    rf1_row = db_session.query(RefreshToken).filter(RefreshToken.id == rf1_id).first()
+    rf2_row = db_session.query(RefreshToken).filter(RefreshToken.id == rf2_id).first()
+    assert rf1_row.revoked_at is not None
+    first_revoked_at = rf1_row.revoked_at
+    assert rf2_row.revoked_at is None
+
+    # 3. Repeating logout on already-revoked token is idempotent and keeps original revoked_at
+    logout_again = client.post("/api/v1/auth/logout", json={"refresh_token": refresh_1})
+    assert logout_again.status_code == 200
+    db_session.expire_all()
+    rf1_row = db_session.query(RefreshToken).filter(RefreshToken.id == rf1_id).first()
+    assert rf1_row.revoked_at == first_revoked_at
+
+    # Session 1 refresh token is now rejected
+    refresh_1_after = client.post("/api/v1/auth/refresh", json={"refresh_token": refresh_1})
+    assert refresh_1_after.status_code == 401
+
+    # 4. Unrelated session 2 (refresh token & access JWT) remains completely valid
+    me_2 = client.get("/api/v1/users/me", headers={"Authorization": f"Bearer {access_2}"})
+    assert me_2.status_code == 200
+    rot_2 = client.post("/api/v1/auth/refresh", json={"refresh_token": refresh_2})
+    assert rot_2.status_code == 200
+    rotated_refresh_2 = rot_2.json()["refresh_token"]
+    rotated_rf2_id, _ = rotated_refresh_2.split(":", 1)
+
+    # 5. Expired token logout behaves safely without modifying revoked_at
+    db_session.query(RefreshToken).filter(RefreshToken.id == rotated_rf2_id).update(
+        {"expires_at": datetime.utcnow() - timedelta(minutes=5)}
+    )
+    db_session.commit()
+
+    exp_logout = client.post("/api/v1/auth/logout", json={"refresh_token": rotated_refresh_2})
+    assert exp_logout.status_code == 200
+    db_session.expire_all()
+    exp_row = db_session.query(RefreshToken).filter(RefreshToken.id == rotated_rf2_id).first()
+    assert exp_row.revoked_at is None
+
+    exp_refresh = client.post("/api/v1/auth/refresh", json={"refresh_token": rotated_refresh_2})
+    assert exp_refresh.status_code == 401
+    assert exp_refresh.json()["error"]["code"] == "TOKEN_EXPIRED"
+
+
+def test_12_refresh_id_only_cannot_trigger_family_revocation(client, tenant_fixture):
+    """
+    Attack Scenario 12:
+    Presenting a revoked token ID with an incorrect secret to /auth/refresh
+    must fail with INVALID_TOKEN and must NOT revoke the active rotated token in that family.
+    """
+    user = tenant_fixture["user"]
+    login_resp = client.post("/api/v1/auth/login", json={
+        "email": user.email,
+        "password": "SuperSecretPassword123!"
+    })
+    token1 = login_resp.json()["refresh_token"]
+    rf1_id, _ = token1.split(":", 1)
+
+    rot_resp = client.post("/api/v1/auth/refresh", json={"refresh_token": token1})
+    assert rot_resp.status_code == 200
+    token2 = rot_resp.json()["refresh_token"]
+
+    # Wrong secret paired with revoked rf1_id must NOT trigger family revocation
+    forged_reuse = client.post("/api/v1/auth/refresh", json={"refresh_token": f"{rf1_id}:attacker-guess"})
+    assert forged_reuse.status_code == 401
+    assert forged_reuse.json()["error"]["code"] == "INVALID_TOKEN"
+
+    # Legitimate token2 remains valid and rotates normally
+    rot2_resp = client.post("/api/v1/auth/refresh", json={"refresh_token": token2})
+    assert rot2_resp.status_code == 200

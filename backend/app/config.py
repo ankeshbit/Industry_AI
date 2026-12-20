@@ -3,8 +3,11 @@ Application Configuration Module for INDUSTRIA AI (PRD v1.2)
 Loads environment settings with strict validation and safe defaults.
 """
 
+import json
 import os
 from pathlib import Path
+from typing import List
+from urllib.parse import urlparse
 
 _DEFAULT_SECRET_KEY = "industria-ai-dev-secret-key-change-in-production-1234567890"
 _INSECURE_SECRETS = {
@@ -24,6 +27,77 @@ try:
 except ImportError:
     pass
 
+def parse_cors_origins(
+    raw_cors: str = "",
+    app_env: str = "development",
+    frontend_url: str = "http://localhost:3000",
+) -> List[str]:
+    """
+    Parses CORS_ORIGINS from comma-separated string or JSON array.
+    Strips trailing slashes, deduplicates preserving order, and defaults to explicit
+    Vite/Docker local origins in development (never wildcard '*').
+    """
+    raw = (raw_cors or "").strip()
+    parsed: List[str] = []
+
+    if raw:
+        if raw.startswith("["):
+            try:
+                loaded = json.loads(raw)
+                if not isinstance(loaded, list):
+                    raise ValueError("CORS_ORIGINS JSON must be a list of origin strings.")
+                candidates = [str(item) for item in loaded]
+            except json.JSONDecodeError as exc:
+                raise RuntimeError(f"Invalid JSON in CORS_ORIGINS: {exc}") from exc
+        else:
+            candidates = raw.split(",")
+
+        for item in candidates:
+            cleaned = item.strip().rstrip("/")
+            if cleaned and cleaned not in parsed:
+                parsed.append(cleaned)
+        return parsed
+
+    normalized_frontend = (frontend_url or "http://localhost:3000").strip().rstrip("/")
+    if (app_env or "development").lower() == "production":
+        return [normalized_frontend] if normalized_frontend else []
+
+    defaults = [
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+    ]
+    if normalized_frontend and normalized_frontend not in defaults:
+        defaults.append(normalized_frontend)
+    return defaults
+
+
+def validate_cors_origins(origins: List[str], app_env: str) -> None:
+    """Validates parsed CORS origins and enforces production / wildcard restrictions."""
+    if not origins:
+        raise RuntimeError(
+            "CRITICAL CONFIGURATION ERROR: CORS_ORIGINS resolved to an empty list."
+        )
+
+    env_lower = (app_env or "development").lower()
+    if "*" in origins and env_lower == "production":
+        raise RuntimeError(
+            "CRITICAL SECURITY CONFIGURATION ERROR: Wildcard '*' CORS origin is strictly forbidden in production. "
+            "Configure specific allowed frontend origins via CORS_ORIGINS."
+        )
+
+    for origin in origins:
+        if origin == "*":
+            continue
+        parsed = urlparse(origin)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc or parsed.path or parsed.query or parsed.fragment:
+            raise RuntimeError(
+                f"CRITICAL CONFIGURATION ERROR: Invalid CORS origin '{origin}'. "
+                "Each origin must be an exact http(s)://host[:port] origin without path or query."
+            )
+
+
 class Settings:
     PROJECT_NAME: str = "INDUSTRIA AI"
     API_V1_PREFIX: str = "/api/v1"
@@ -34,6 +108,8 @@ class Settings:
     
     # Security & Tokens (PRD v1.2 §15, SEC-01..SEC-05)
     APP_ENV: str = os.getenv("APP_ENV", "development").lower()
+    _default_auto_migrate: str = "false" if os.getenv("APP_ENV", "development").lower() == "production" else "true"
+    RUN_MIGRATIONS_ON_STARTUP: bool = os.getenv("RUN_MIGRATIONS_ON_STARTUP", _default_auto_migrate).lower() in ("true", "1", "yes")
     SECRET_KEY: str = os.getenv("SECRET_KEY", _DEFAULT_SECRET_KEY)
     ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 15
@@ -88,18 +164,11 @@ class Settings:
 
     # CORS Origins (PRD v1.2 §11.1, SEC-05)
     _raw_cors: str = os.getenv("CORS_ORIGINS", "")
-    if _raw_cors:
-        CORS_ORIGINS: list = [origin.strip() for origin in _raw_cors.split(",") if origin.strip()]
-    elif os.getenv("APP_ENV", "development").lower() == "production":
-        CORS_ORIGINS: list = [os.getenv("FRONTEND_URL", "http://localhost:3000").rstrip("/")]
-    else:
-        CORS_ORIGINS: list = [
-            "http://localhost:3000",
-            "http://localhost:5173",
-            "http://127.0.0.1:3000",
-            "http://127.0.0.1:5173",
-            "*"
-        ]
+    CORS_ORIGINS: List[str] = parse_cors_origins(
+        raw_cors=_raw_cors,
+        app_env=os.getenv("APP_ENV", "development").lower(),
+        frontend_url=os.getenv("FRONTEND_URL", "http://localhost:3000"),
+    )
 
     # Storage (PRD v1.2 §12.3)
     # Keys always follow org/{organisation_id}/datasets/{id}/v{n}/{uuid}.csv
@@ -126,6 +195,9 @@ class Settings:
         Validates required environment variables and production security thresholds.
         Fails fast at startup if insecure settings or default credentials are used in production.
         """
+        # Validate CORS origins format in all environments and forbid wildcards in production
+        validate_cors_origins(self.CORS_ORIGINS, self.APP_ENV)
+
         if self.APP_ENV == "production":
             # 1. Enforce strong, non-default SECRET_KEY (minimum 32 characters)
             if not self.SECRET_KEY or self.SECRET_KEY in _INSECURE_SECRETS:

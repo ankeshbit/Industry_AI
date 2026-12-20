@@ -708,14 +708,6 @@ def save_column_mapping(
     forbidden_features = [f.lower().replace(" ", "_") for f in doc.get("forbidden_features", [])]
     all_forbidden = set(forbidden_features) | {f.lower().replace(" ", "_") for f in FORBIDDEN_COLUMNS}
 
-    # Verify all required features from profile are present in mapping
-    missing_required = set(required_features.keys()) - set(mappings.keys())
-    if missing_required:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail={"error": {"code": "E_MISSING_FEATURE", "message": f"Missing required feature mapping: {sorted(list(missing_required))}"}}
-        )
-
     # Verify that mapped columns exist in dataset version
     dv_col_names = {c.name for c in dv.columns}
     for canonical_name, spec in mappings.items():
@@ -803,5 +795,14 @@ def save_column_mapping(
 
     # Trigger re-validation report computation with the new mapping
     compute_quality_score_and_report(db, dataset_version_id, mapping_id=mapping_record.id)
+
+    # If any required feature was omitted in the mapping, persist the partial mapping state for
+    # diagnostic compatibility evaluation but reject the mapping confirmation with 422 E_MISSING_FEATURE
+    missing_required = set(required_features.keys()) - set(mappings.keys())
+    if missing_required:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"error": {"code": "E_MISSING_FEATURE", "message": f"Missing required feature mapping: {sorted(list(missing_required))}"}}
+        )
 
     return mapping_record

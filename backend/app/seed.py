@@ -235,7 +235,7 @@ def seed_database(db: Session) -> None:
     models = [
         {
             "registry_name": "ai4i_failure_clf_notype",
-            "version": "1.0.0",
+            "version": "3.0.0",
             "pipeline": "A",
             "configuration": "NO_TYPE",
             "algorithm": "XGBoost (Calibrated Platt Scaling)",
@@ -255,7 +255,7 @@ def seed_database(db: Session) -> None:
         },
         {
             "registry_name": "ai4i_failure_clf_typed",
-            "version": "1.0.0",
+            "version": "3.0.0",
             "pipeline": "A",
             "configuration": "WITH_TYPE",
             "algorithm": "XGBoost (Calibrated Platt Scaling)",
@@ -280,8 +280,13 @@ def seed_database(db: Session) -> None:
         evals = m.pop("evaluations")
         model_obj = db.query(ModelVersion).filter(
             ModelVersion.registry_name == m["registry_name"],
-            ModelVersion.version == m["version"]
-        ).first()
+            ModelVersion.stage == "PRODUCTION"
+        ).order_by(ModelVersion.promoted_at.desc()).first()
+        if not model_obj:
+            model_obj = db.query(ModelVersion).filter(
+                ModelVersion.registry_name == m["registry_name"],
+                ModelVersion.version == m["version"]
+            ).first()
         if not model_obj:
             model_obj = ModelVersion(**m)
             db.add(model_obj)
@@ -289,6 +294,7 @@ def seed_database(db: Session) -> None:
         else:
             model_obj.algorithm = m["algorithm"]
             model_obj.thresholds = m["thresholds"]
+            model_obj.model_card_uri = m["model_card_uri"]
             db.flush()
         _sync_evaluations(db, model_obj, evals)
     db.commit()

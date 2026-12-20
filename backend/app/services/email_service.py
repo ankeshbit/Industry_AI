@@ -200,6 +200,9 @@ def send_password_reset_email(
                     except Exception:
                         pass
     else:
+        if settings.APP_ENV == "production":
+            logger.error("SMTP_HOST is not configured in production; refusing to fake password reset email delivery.")
+            return False
         # Development / Local Testing Mode: captured safely in development outbox
         record = {
             "to_email": to_email_clean,

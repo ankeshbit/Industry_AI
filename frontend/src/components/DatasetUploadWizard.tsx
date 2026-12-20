@@ -125,7 +125,7 @@ export const DatasetUploadWizard: React.FC<DatasetUploadWizardProps> = ({ machin
       if (!resp.ok) throw new Error('Sample dataset file not found on server.');
       const blob = await resp.blob();
       const sampleFile = new File([blob], 'ai4i_canonical_sample_100rows.csv', { type: 'text/csv' });
-      setDatasetName('AI4I Benchmark Sample Ingestion');
+      setDatasetName('Sample Operating Dataset');
       handleSelectFile(sampleFile);
     } catch (err: any) {
       setError({
@@ -241,13 +241,13 @@ export const DatasetUploadWizard: React.FC<DatasetUploadWizardProps> = ({ machin
                   Step {step} of 2
                 </span>
                 <h3 className="text-base font-bold text-slate-900">
-                  {step === 1 ? 'Dataset Ingestion & Client Preview' : 'Canonical Schema Alignment'}
+                  {step === 1 ? 'Upload Dataset & Preview' : 'Map Sensor Columns'}
                 </h3>
               </div>
               <p className="text-xs text-slate-500 mt-0.5">
                 {step === 1 
                   ? 'Select or drag your machine operating CSV dataset for schema inspection.'
-                  : 'Map your sensor columns to AI4I canonical physical dimensions and units.'}
+                  : 'Map your sensor columns to standard operating parameters and units.'}
               </p>
             </div>
           </div>

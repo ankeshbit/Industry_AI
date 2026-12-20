@@ -76,17 +76,22 @@ def get_machine_datasets(
         Dataset.machine_id == id,
         Dataset.organisation_id == current_user.organisation_id
     ).all()
-    return [
-        {
+    result = []
+    for d in datasets:
+        latest_version = max(d.versions, key=lambda v: v.version_no) if d.versions else None
+        result.append({
             "id": d.id,
+            "machine_id": d.machine_id,
             "name": d.name,
             "description": d.description,
             "dataset_type": d.dataset_type,
             "versions_count": len(d.versions),
+            "current_version_id": latest_version.id if latest_version else None,
+            "latest_status": latest_version.status if latest_version else "EMPTY",
+            "latest_row_count": latest_version.row_count if latest_version else 0,
             "created_at": d.created_at.isoformat()
-        }
-        for d in datasets
-    ]
+        })
+    return result
 
 @router.get("/datasets/{id}", status_code=status.HTTP_200_OK)
 def get_dataset_details(

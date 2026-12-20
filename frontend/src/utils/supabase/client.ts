@@ -14,11 +14,15 @@ function isValidHttpUrl(str?: string): boolean {
 function isValidKey(key?: string): boolean {
   if (!key) return false;
   const trimmed = key.trim();
+  const lower = trimmed.toLowerCase();
   if (
     trimmed === '' ||
-    trimmed === 'your-supabase-anon-public-key' ||
-    trimmed === 'your-supabase-anon-key' ||
-    trimmed.startsWith('your-')
+    lower === 'null' ||
+    lower === 'undefined' ||
+    lower === 'placeholder' ||
+    lower === 'your-supabase-anon-public-key' ||
+    lower === 'your-supabase-anon-key' ||
+    lower.startsWith('your-')
   ) {
     return false;
   }
@@ -63,11 +67,19 @@ export const isSupabaseConfigured = (): boolean => {
 
 /**
  * Initializes or updates the browser Supabase client with runtime credentials (e.g. from backend /auth/config).
+ * Idempotent when called repeatedly with identical valid credentials.
  */
 export const initSupabaseClient = (url?: string | null, key?: string | null): SupabaseClient | null => {
-  if (url && key && isValidHttpUrl(url) && isValidKey(key)) {
-    activeUrl = url.trim();
-    activeKey = key.trim();
+  const trimmedUrl = url?.trim() || '';
+  const trimmedKey = key?.trim() || '';
+
+  if (isValidHttpUrl(trimmedUrl) && isValidKey(trimmedKey)) {
+    if (browserClient && activeUrl === trimmedUrl && activeKey === trimmedKey) {
+      supabase = browserClient;
+      return browserClient;
+    }
+    activeUrl = trimmedUrl;
+    activeKey = trimmedKey;
     browserClient = createBrowserClient(activeUrl, activeKey, {
       auth: {
         persistSession: true,
@@ -77,6 +89,9 @@ export const initSupabaseClient = (url?: string | null, key?: string | null): Su
     });
     supabase = browserClient;
     return browserClient;
+  }
+  if ((trimmedUrl || trimmedKey) && !browserClient) {
+    console.warn('INDUSTRIA AI Auth: Ignoring invalid Supabase client configuration.');
   }
   return browserClient;
 };
@@ -92,6 +107,30 @@ export let supabase: SupabaseClient | null = browserClient;
  */
 export const getSupabaseClient = (): SupabaseClient | null => {
   return browserClient;
+};
+
+/**
+ * Resets the singleton Supabase client for automated testing.
+ */
+export const resetSupabaseClientForTesting = (url = '', key = ''): void => {
+  const trimmedUrl = url.trim();
+  const trimmedKey = key.trim();
+  if (isValidHttpUrl(trimmedUrl) && isValidKey(trimmedKey)) {
+    activeUrl = trimmedUrl;
+    activeKey = trimmedKey;
+    browserClient = createBrowserClient(activeUrl, activeKey, {
+      auth: {
+        persistSession: true,
+        autoRefreshToken: true,
+        detectSessionInUrl: true,
+      },
+    });
+  } else {
+    activeUrl = '';
+    activeKey = '';
+    browserClient = null;
+  }
+  supabase = browserClient;
 };
 
 /**

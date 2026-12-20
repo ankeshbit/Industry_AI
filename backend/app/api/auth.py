@@ -14,8 +14,8 @@ from backend.app.models.auth import User, Organisation
 from backend.app.api.deps import get_current_user, require_org_admin
 from backend.app.services.auth_service import (
     register_organisation, login_user, rotate_refresh_token,
-    request_password_reset, verify_reset_token, reset_user_password,
-    hash_password
+    revoke_refresh_token, request_password_reset, verify_reset_token,
+    reset_user_password, hash_password
 )
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
@@ -86,18 +86,12 @@ def refresh(req: RefreshRequest, db: Session = Depends(get_db)):
 @router.post("/logout", status_code=status.HTTP_200_OK)
 def logout(req: RefreshRequest, db: Session = Depends(get_db)):
     """
-    Revokes the refresh token.
+    Verifies and revokes the supplied refresh token for this session.
     """
     try:
-        rf_id, _ = req.refresh_token.split(":", 1)
-        from backend.app.models.auth import RefreshToken
-        from datetime import datetime
-        rf = db.query(RefreshToken).filter(RefreshToken.id == rf_id).first()
-        if rf:
-            rf.revoked_at = datetime.utcnow()
-            db.commit()
+        revoke_refresh_token(db=db, token_string=req.refresh_token)
     except Exception:
-        pass
+        db.rollback()
     return {"message": "Logged out successfully."}
 
 def get_trusted_client_ip(request: Request) -> str:

@@ -79,7 +79,7 @@ All figures below are forensic empirical values extracted directly from `ml/arti
 - **Winning Hyperparameters:** `learning_rate=0.1, max_depth=4, min_child_weight=1, colsample_bytree=1.0, subsample=0.7, n_estimators=74, tree_method="hist", random_state=42`
 - **Class Balancing:** `scale_pos_weight = N_neg / N_pos = 28.47` (computed on Sub-Train)
 - **Artifact Path:** `ml/artifacts/models/production_m2_config_a.joblib`
-- **Artifact SHA-256:** `caa17fdb6c6871afdd87c5bd05d1ad5bc5a568e2c94877935bd242fbcb16824a`
+- **Artifact SHA-256:** `ea1b170023571ab696fe4b969a053bb1a9d742e073144bba066d24585d738630`
 - **Training Domain:** `REFERENCE_DATASET` (Synthetic AI4I 2020)
 - **Reliability Tier:** `REFERENCE_ONLY`
 

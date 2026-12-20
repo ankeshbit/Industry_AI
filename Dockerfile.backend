@@ -1,31 +1,48 @@
-# Dockerfile for INDUSTRIA AI Backend & Worker (PRD v1.2 §11.1)
+# Dockerfile for INDUSTRIA AI Backend, Worker & Migrations
 FROM python:3.10-slim
 
 WORKDIR /app
 
-# Install system dependencies
+# Install system dependencies (build tools, curl for healthchecks, procps for process management)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     curl \
+    procps \
     && rm -rf /var/lib/apt/lists/*
 
-# Copy requirements
+# Copy and install dependencies
 COPY backend/requirements.txt requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Copy source code and artifacts
+# Copy source code, alembic migrations, artifacts, and configuration
 COPY backend /app/backend
 COPY ml /app/ml
+COPY alembic /app/alembic
+COPY alembic.ini /app/alembic.ini
 COPY samples /app/samples
 COPY docs /app/docs
 
-# Verify / provision production model artifacts
-RUN python -m ml.src.models.provision_artifacts
+# Verify Alembic migration graph and provision production model artifacts during build
+RUN PYTHONPATH=/app alembic heads && python -m ml.src.models.provision_artifacts
+
+# Create dedicated non-root user and group
+RUN groupadd -g 10001 industria && \
+    useradd -u 10001 -g industria -s /bin/bash -m industria
+
+# Setup storage directory and assign file ownership
+RUN mkdir -p /app/storage && \
+    chown -R industria:industria /app
+
+# Switch to non-root user
+USER industria
 
 ENV PYTHONPATH=/app
 ENV PYTHONUNBUFFERED=1
 
 EXPOSE 8000
 
-CMD ["uvicorn", "backend.app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+# Container liveness health check
+HEALTHCHECK --interval=15s --timeout=5s --start-period=10s --retries=3 \
+    CMD curl -f http://localhost:8000/health/live || exit 1
 
+CMD ["uvicorn", "backend.app.main:app", "--host", "0.0.0.0", "--port", "8000"]

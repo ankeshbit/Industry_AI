@@ -27,7 +27,7 @@ import json
 import hashlib
 import time
 from pathlib import Path
-from typing import Dict, Any, Tuple, Optional
+from typing import Dict, Any, Tuple, Optional, List
 import numpy as np
 import pandas as pd
 import joblib

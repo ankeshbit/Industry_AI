@@ -39,6 +39,8 @@ def _verify_supabase_token(token: str) -> Optional[Dict[str, Any]]:
                 return {
                     "id": payload.get("sub"),
                     "email": payload.get("email"),
+                    "email_confirmed_at": payload.get("email_confirmed_at"),
+                    "confirmed_at": payload.get("confirmed_at"),
                     "user_metadata": payload.get("user_metadata") or {}
                 }
         except jwt.ExpiredSignatureError:
@@ -64,6 +66,8 @@ def _verify_supabase_token(token: str) -> Optional[Dict[str, Any]]:
                     return {
                         "id": data.get("id"),
                         "email": data.get("email"),
+                        "email_confirmed_at": data.get("email_confirmed_at"),
+                        "confirmed_at": data.get("confirmed_at"),
                         "user_metadata": data.get("user_metadata") or {}
                     }
         except Exception:

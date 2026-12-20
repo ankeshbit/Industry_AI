@@ -1,6 +1,6 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { api, User, CompatibilityCheck, AnalysisResult, Machine } from './api';
-import { supabase, isSupabaseConfigured } from './utils/supabase/client';
+import { getSupabaseClient, initSupabaseClient, isSupabaseConfigured } from './utils/supabase/client';
 import { AuthModal } from './components/AuthModal';
 import { Sidebar, NavSection } from './components/Sidebar';
 import { Header } from './components/Header';
@@ -18,6 +18,9 @@ import { Cpu, UploadCloud, Plus, X, ArrowRight } from 'lucide-react';
 export function App() {
   const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [authChecked, setAuthChecked] = useState(false);
+  const authGenerationRef = useRef(0);
+  const lastSyncedTokenRef = useRef<string | null>(null);
+  const hasSyncedUserRef = useRef(false);
 
   // Password Reset URL Token state
   const [resetToken, setResetToken] = useState<string | null>(() => {
@@ -44,9 +47,11 @@ export function App() {
   const [showHowItWorksModal, setShowHowItWorksModal] = useState(false);
 
   // Workflow & Interactive Inter-View State
+  const [authInitialView, setAuthInitialView] = useState<'auth' | 'forgot_password'>('auth');
   const [activeMachineForUpload, setActiveMachineForUpload] = useState<string | null>(null);
   const [activeCheck, setActiveCheck] = useState<CompatibilityCheck | null>(null);
   const [targetAnalysisId, setTargetAnalysisId] = useState<string | null>(null);
+  const [selectedDatasetIdForAnalysis, setSelectedDatasetIdForAnalysis] = useState<string | null>(null);
   const [selectedExplainabilityRow, setSelectedExplainabilityRow] = useState<any | null>(null);
 
   // Quick Ingest Target Picker Modal
@@ -55,79 +60,219 @@ export function App() {
   const [loadingMachines, setLoadingMachines] = useState(false);
 
   useEffect(() => {
+    let isActive = true;
     let subscription: { unsubscribe: () => void } | null = null;
+    let listenerRegistered = false;
+    let initialSessionHandledByListener = false;
+    let pendingMe: { token: string; promise: Promise<void> } | null = null;
 
-    if (isSupabaseConfigured() && supabase) {
-      const { data } = supabase.auth.onAuthStateChange(async (event, session) => {
-        if (event === 'PASSWORD_RECOVERY') {
-          setResetToken('supabase');
-        } else if (event === 'SIGNED_IN' && session) {
-          localStorage.setItem('access_token', session.access_token);
-          localStorage.setItem('refresh_token', session.refresh_token);
-          try {
-            const user = await api.auth.getMe();
-            setCurrentUser(user);
-          } catch {
-            // caught during session validation
-          }
-        } else if (event === 'TOKEN_REFRESHED' && session) {
-          localStorage.setItem('access_token', session.access_token);
-          localStorage.setItem('refresh_token', session.refresh_token);
-        } else if (event === 'SIGNED_OUT') {
-          localStorage.removeItem('access_token');
-          localStorage.removeItem('refresh_token');
-          setCurrentUser(null);
-        }
-      });
-      subscription = data.subscription;
-    }
+    const bumpGeneration = () => {
+      authGenerationRef.current += 1;
+      return authGenerationRef.current;
+    };
 
-    async function checkAuth() {
-      // Synchronize provider configuration with backend
-      await api.auth.getConfig().catch(() => undefined);
+    const syncTokenToStorage = (accessToken: string, refreshToken?: string | null) => {
+      localStorage.setItem('access_token', accessToken);
+      if (refreshToken) {
+        localStorage.setItem('refresh_token', refreshToken);
+      } else {
+        localStorage.removeItem('refresh_token');
+      }
+    };
 
-      // Check for existing Supabase session if configured
-      if (isSupabaseConfigured() && supabase) {
-        try {
-          const { data: { session } } = await supabase.auth.getSession();
-          if (session) {
-            localStorage.setItem('access_token', session.access_token);
-            localStorage.setItem('refresh_token', session.refresh_token);
-          }
-        } catch {
-          // ignore
-        }
+    const clearSessionStorage = () => {
+      localStorage.removeItem('access_token');
+      localStorage.removeItem('refresh_token');
+      lastSyncedTokenRef.current = null;
+      hasSyncedUserRef.current = false;
+    };
+
+    const syncUserWithBackend = async (token: string, expectedGen: number) => {
+      if (!isActive || expectedGen !== authGenerationRef.current) return;
+      if (hasSyncedUserRef.current && lastSyncedTokenRef.current === token) {
+        return;
+      }
+      if (pendingMe && pendingMe.token === token) {
+        return pendingMe.promise;
       }
 
-      const token = localStorage.getItem('access_token');
-      if (token) {
+      const promise = (async () => {
         try {
           const user = await api.auth.getMe();
+          if (!isActive || expectedGen !== authGenerationRef.current) {
+            return;
+          }
+          lastSyncedTokenRef.current = token;
+          hasSyncedUserRef.current = true;
           setCurrentUser(user);
         } catch (e: any) {
-          localStorage.removeItem('access_token');
-          localStorage.removeItem('refresh_token');
+          if (!isActive || expectedGen !== authGenerationRef.current) {
+            return;
+          }
+          clearSessionStorage();
+          setCurrentUser(null);
           if (e?.code === 'TOKEN_REVOKED') {
-            sessionStorage.setItem('session_invalidated_notice', 'Your session has been invalidated for security. Please sign in again.');
+            sessionStorage.setItem(
+              'session_invalidated_notice',
+              'Your session has been invalidated for security. Please sign in again.'
+            );
+          }
+        } finally {
+          if (pendingMe?.token === token) {
+            pendingMe = null;
           }
         }
+      })();
+
+      pendingMe = { token, promise };
+      return promise;
+    };
+
+    async function initializeAuth() {
+      const startGen = authGenerationRef.current;
+
+      // 1. Load backend auth config FIRST so dynamic Supabase credentials are initialized before attaching listeners
+      let useSupabase = false;
+      try {
+        const cfg = await api.auth.getConfig();
+        if (!isActive || startGen !== authGenerationRef.current) return;
+        if (cfg?.auth_provider === 'supabase') {
+          if (!isSupabaseConfigured() && cfg.supabase_url && cfg.supabase_anon_key) {
+            initSupabaseClient(cfg.supabase_url, cfg.supabase_anon_key);
+          }
+          useSupabase = isSupabaseConfigured() && Boolean(getSupabaseClient());
+        } else {
+          useSupabase = false;
+        }
+      } catch {
+        if (!isActive || startGen !== authGenerationRef.current) return;
+        useSupabase = isSupabaseConfigured() && Boolean(getSupabaseClient());
       }
-      setAuthChecked(true);
+
+      const sbClient = useSupabase ? getSupabaseClient() : null;
+
+      // 2. Register Supabase auth state listener exactly once after config is ready
+      if (sbClient && !listenerRegistered) {
+        listenerRegistered = true;
+        const { data } = sbClient.auth.onAuthStateChange(async (event, session) => {
+          if (!isActive) return;
+
+          if (event === 'INITIAL_SESSION') {
+            initialSessionHandledByListener = true;
+            const gen = authGenerationRef.current;
+            if (session?.access_token) {
+              syncTokenToStorage(session.access_token, session.refresh_token);
+              await syncUserWithBackend(session.access_token, gen);
+            } else {
+              clearSessionStorage();
+              setCurrentUser(null);
+            }
+            if (isActive) setAuthChecked(true);
+            return;
+          }
+
+          if (event === 'PASSWORD_RECOVERY') {
+            if (session?.access_token) {
+              syncTokenToStorage(session.access_token, session.refresh_token);
+            }
+            setResetToken('supabase');
+            if (isActive) setAuthChecked(true);
+            return;
+          }
+
+          if (event === 'SIGNED_IN' && session?.access_token) {
+            const gen =
+              lastSyncedTokenRef.current === session.access_token
+                ? authGenerationRef.current
+                : bumpGeneration();
+            syncTokenToStorage(session.access_token, session.refresh_token);
+            await syncUserWithBackend(session.access_token, gen);
+            if (isActive) setAuthChecked(true);
+            return;
+          }
+
+          if ((event === 'TOKEN_REFRESHED' || event === 'USER_UPDATED') && session?.access_token) {
+            const tokenChanged = lastSyncedTokenRef.current !== session.access_token;
+            const gen = tokenChanged ? bumpGeneration() : authGenerationRef.current;
+            syncTokenToStorage(session.access_token, session.refresh_token);
+            if (!hasSyncedUserRef.current) {
+              await syncUserWithBackend(session.access_token, gen);
+            } else {
+              lastSyncedTokenRef.current = session.access_token;
+            }
+            return;
+          }
+
+          if (event === 'SIGNED_OUT') {
+            bumpGeneration();
+            pendingMe = null;
+            clearSessionStorage();
+            setCurrentUser(null);
+            if (isActive) setAuthChecked(true);
+          }
+        });
+        subscription = data?.subscription ?? null;
+      }
+
+      if (!isActive) {
+        subscription?.unsubscribe();
+        subscription = null;
+        return;
+      }
+
+      // 3. Restore session cleanly without duplicating listener INITIAL_SESSION work
+      if (sbClient) {
+        if (!initialSessionHandledByListener) {
+          const restoreGen = authGenerationRef.current;
+          try {
+            const { data: { session } } = await sbClient.auth.getSession();
+            if (!isActive || restoreGen !== authGenerationRef.current) return;
+            if (!initialSessionHandledByListener) {
+              if (session?.access_token) {
+                syncTokenToStorage(session.access_token, session.refresh_token);
+                await syncUserWithBackend(session.access_token, restoreGen);
+              } else {
+                clearSessionStorage();
+              }
+            }
+          } catch {
+            // ignore getSession errors; authChecked will still complete
+          }
+        }
+      } else {
+        // Native local authentication session restoration
+        const token = localStorage.getItem('access_token');
+        if (token) {
+          await syncUserWithBackend(token, authGenerationRef.current);
+        }
+      }
+
+      if (isActive) {
+        setAuthChecked(true);
+      }
     }
-    checkAuth();
+
+    initializeAuth();
 
     return () => {
+      isActive = false;
       subscription?.unsubscribe();
+      subscription = null;
     };
   }, []);
 
   const handleLogout = () => {
+    authGenerationRef.current += 1;
+    lastSyncedTokenRef.current = null;
+    hasSyncedUserRef.current = false;
     api.auth.logout();
     setCurrentUser(null);
-    setCurrentSection('dashboard');
+    setAuthInitialView('auth');
+    setCurrentSection('overview');
     setActiveCheck(null);
     setActiveMachineForUpload(null);
     setTargetAnalysisId(null);
+    setSelectedDatasetIdForAnalysis(null);
     setSelectedExplainabilityRow(null);
   };
 
@@ -154,7 +299,7 @@ export function App() {
     return (
       <div className="min-h-screen bg-slate-50 flex flex-col items-center justify-center text-slate-500 text-sm font-medium">
         <div className="w-8 h-8 border-3 border-sky-600 border-t-transparent rounded-full animate-spin mb-3"></div>
-        Initializing INDUSTRIA AI workspace & Neon DB connection...
+        Initializing INDUSTRIA AI workspace...
       </div>
     );
   }
@@ -184,16 +329,29 @@ export function App() {
         }}
         onRequestNewLink={() => {
           handleClearResetToken();
+          setAuthInitialView('forgot_password');
         }}
         onCancel={() => {
           handleClearResetToken();
+          setAuthInitialView('auth');
         }}
       />
     );
   }
 
   if (!currentUser) {
-    return <AuthModal onSuccess={(user) => setCurrentUser(user)} />;
+    return (
+      <AuthModal
+        initialView={authInitialView}
+        onSuccess={(user) => {
+          authGenerationRef.current += 1;
+          lastSyncedTokenRef.current = localStorage.getItem('access_token');
+          hasSyncedUserRef.current = true;
+          setAuthInitialView('auth');
+          setCurrentUser(user);
+        }}
+      />
+    );
   }
 
   return (
@@ -242,6 +400,8 @@ export function App() {
             <DatasetsView
               onStartUpload={(mId) => handleOpenQuickUpload(mId)}
               onNavigateToAnalysis={(datasetId) => {
+                setSelectedDatasetIdForAnalysis(datasetId || null);
+                setTargetAnalysisId(null);
                 setCurrentSection('analysis');
               }}
             />
@@ -253,6 +413,7 @@ export function App() {
             currentSection === 'explainability') && (
             <AnalysisView
               initialResultId={targetAnalysisId}
+              initialDatasetId={selectedDatasetIdForAnalysis}
               onOpenUpload={(mId) => handleOpenQuickUpload(mId)}
               onNavigateToReports={() => setCurrentSection('reports')}
             />
@@ -274,9 +435,9 @@ export function App() {
         <footer className="border-t border-slate-200/80 bg-white/60 py-3.5 px-6 text-center sm:text-left flex flex-col sm:flex-row items-center justify-between text-xs text-slate-500 font-mono">
           <div className="flex items-center gap-2">
             <img src="/logo.png" alt="Industry AI" className="w-4 h-4 object-contain" />
-            <span>INDUSTRIA AI • Predictive Maintenance Platform • Authoritative PRD v1.2</span>
+            <span>INDUSTRIA AI • Predictive Maintenance Platform</span>
           </div>
-          <span className="mt-1 sm:mt-0 text-[11px] text-slate-400">Stage 3 Validated • Pure Software Modular Monolith</span>
+          <span className="mt-1 sm:mt-0 text-[11px] text-slate-400">Calibrated Predictive Analytics</span>
         </footer>
       </div>
 
@@ -298,7 +459,7 @@ export function App() {
             </div>
 
             <p className="text-xs text-slate-600">
-              Choose the physical machine tool that produced this sensor dataset. Active machines only (AC-MM-2).
+              Choose the physical machine tool that produced this sensor dataset. Active machines only.
             </p>
 
             {loadingMachines ? (

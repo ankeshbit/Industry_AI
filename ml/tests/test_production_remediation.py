@@ -4,7 +4,10 @@ Validates Architecture v1.4.2 §12.1 (Multi-Objective Statistical Parity Selecti
 and §12.2 (Production Hyperparameter and Boosting Rounds Aggregation Procedure).
 """
 
+import importlib
 import json
+import sys
+import typing
 from pathlib import Path
 import hashlib
 import numpy as np
@@ -17,6 +20,82 @@ from ml.src.models.train_production_model import (
     MODELS_DIR,
     compute_sha256,
 )
+
+
+def test_import_train_production_model_and_type_annotations_without_training(monkeypatch):
+    """Verify train_production_model imports cleanly without NameError and without triggering training."""
+    mod_name = "ml.src.models.train_production_model"
+    # Patch joblib.dump and sklearn fit before reloading to prove import does not execute training
+    training_calls = []
+
+    def fail_if_training(*args, **kwargs):
+        training_calls.append((args, kwargs))
+        raise AssertionError("Importing train_production_model triggered unintended model training!")
+
+    monkeypatch.setattr(joblib, "dump", fail_if_training)
+    if mod_name in sys.modules:
+        mod = importlib.reload(sys.modules[mod_name])
+    else:
+        mod = importlib.import_module(mod_name)
+
+    assert training_calls == []
+    assert hasattr(mod, "List")
+    assert mod.List is typing.List
+
+    for fn_name in (
+        "compute_sha256",
+        "derive_production_xgboost_params",
+        "partition_development_data",
+        "train_and_package_production_model",
+    ):
+        fn = getattr(mod, fn_name)
+        hints = typing.get_type_hints(fn)
+        assert isinstance(hints, dict)
+
+
+def test_import_all_ml_src_modules_without_side_effect_training():
+    """Ensure all ml.src submodules import cleanly without undefined names or errors."""
+    ml_src_modules = [
+        "ml.src.data.loader",
+        "ml.src.data.nested_splitting",
+        "ml.src.data.splitting",
+        "ml.src.evaluation.cross_validation",
+        "ml.src.evaluation.engine",
+        "ml.src.evaluation.metrics",
+        "ml.src.evaluation.threshold",
+        "ml.src.evaluation.threshold_optimizer",
+        "ml.src.features.engineering",
+        "ml.src.features.schemas",
+        "ml.src.models.calibration",
+        "ml.src.models.logistic_regression",
+        "ml.src.models.prevalence",
+        "ml.src.models.provision_artifacts",
+        "ml.src.models.random_forest",
+        "ml.src.models.train",
+        "ml.src.models.train_production_model",
+        "ml.src.models.xgboost_model",
+        "ml.src.preprocessing.pipeline",
+    ]
+    for module_name in ml_src_modules:
+        mod = importlib.import_module(module_name)
+        assert mod is not None
+
+
+def test_train_and_package_production_model_preserved_in_tmp_dir(tmp_path, monkeypatch):
+    """Confirm training, calibration, thresholding, and packaging still succeed unchanged in an isolated dir."""
+    import ml.src.models.train_production_model as tpm
+
+    monkeypatch.setattr(tpm, "MODELS_DIR", tmp_path)
+    res = tpm.train_and_package_production_model(
+        configuration="A",
+        model_family="M2",
+        output_basename="test_smoke_config_a",
+        random_state=42,
+    )
+    assert Path(res["artifact_path"]).exists()
+    assert Path(res["metadata_path"]).exists()
+    assert res["optimal_threshold"] == 0.0100
+    assert res["historical_benchmark"]["average_precision"] == pytest.approx(0.7617, abs=1e-4)
 
 
 def test_xgboost_parameter_derivation_architecture_12_2():

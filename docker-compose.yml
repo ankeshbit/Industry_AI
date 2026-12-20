@@ -1,23 +1,61 @@
 version: '3.8'
 
+x-backend-env: &backend-env
+  APP_ENV: ${APP_ENV:-development}
+  DATABASE_URL: ${DATABASE_URL:-postgresql://industria_app:industria_dev_password@db:5432/industria_ai}
+  SECRET_KEY: ${SECRET_KEY:-industria-ai-dev-secret-key-change-in-production-1234567890}
+  MULTI_ORG_ENABLED: ${MULTI_ORG_ENABLED:-false}
+  CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
+  STORAGE_DIR: /app/storage
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  SMTP_HOST: ${SMTP_HOST:-}
+  SMTP_PORT: ${SMTP_PORT:-587}
+  SMTP_USER: ${SMTP_USER:-}
+  SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+  SMTP_FROM_EMAIL: ${SMTP_FROM_EMAIL:-noreply@industria-ai.com}
+  SMTP_FROM_NAME: ${SMTP_FROM_NAME:-INDUSTRIA AI}
+  SMTP_TLS: ${SMTP_TLS:-true}
+  SMTP_SSL: ${SMTP_SSL:-false}
+  SUPABASE_URL: ${SUPABASE_URL:-}
+  SUPABASE_ANON_KEY: ${SUPABASE_ANON_KEY:-}
+  SUPABASE_JWT_SECRET: ${SUPABASE_JWT_SECRET:-}
+
 services:
   db:
     image: postgres:16-alpine
     container_name: industria_db
     restart: always
     environment:
-      POSTGRES_DB: industria_ai
-      POSTGRES_USER: industria_app
-      POSTGRES_PASSWORD: industria_dev_password
+      POSTGRES_DB: ${POSTGRES_DB:-industria_ai}
+      POSTGRES_USER: ${POSTGRES_USER:-industria_app}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-industria_dev_password}
     ports:
       - "5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U industria_app -d industria_ai"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-industria_app} -d ${POSTGRES_DB:-industria_ai}"]
       interval: 5s
       timeout: 5s
       retries: 5
+
+  # Dedicated migration runner: guarantees schema migrations and initial seeds execute once
+  # before API or worker start processing traffic
+  migrator:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    container_name: industria_migrator
+    restart: "no"
+    command: >
+      sh -c "alembic upgrade head && python -m backend.app.seed"
+    environment:
+      <<: *backend-env
+    volumes:
+      - storage_data:/app/storage
+    depends_on:
+      db:
+        condition: service_healthy
 
   api:
     build:
@@ -26,21 +64,23 @@ services:
     container_name: industria_api
     restart: always
     environment:
-      DATABASE_URL: postgresql://industria_app:industria_dev_password@db:5432/industria_ai
-      MULTI_ORG_ENABLED: "false"
-      SECRET_KEY: ${SECRET_KEY:-industria-ai-dev-secret-key-change-in-production-1234567890}
+      <<: *backend-env
+      RUN_MIGRATIONS_ON_STARTUP: "false"
     ports:
       - "8000:8000"
     volumes:
-      - ./storage:/app/storage
+      - storage_data:/app/storage
     depends_on:
       db:
         condition: service_healthy
+      migrator:
+        condition: service_completed_successfully
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health/ready"]
       interval: 10s
       timeout: 5s
       retries: 5
+      start_period: 10s
 
   worker:
     build:
@@ -50,14 +90,21 @@ services:
     restart: always
     command: ["python", "-m", "backend.app.worker"]
     environment:
-      DATABASE_URL: postgresql://industria_app:industria_dev_password@db:5432/industria_ai
-      MULTI_ORG_ENABLED: "false"
-      SECRET_KEY: ${SECRET_KEY:-industria-ai-dev-secret-key-change-in-production-1234567890}
+      <<: *backend-env
+      RUN_MIGRATIONS_ON_STARTUP: "false"
     volumes:
-      - ./storage:/app/storage
+      - storage_data:/app/storage
     depends_on:
       db:
         condition: service_healthy
+      migrator:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import time, os; p='/tmp/industria_worker_heartbeat.txt'; exit(0 if os.path.exists(p) and (time.time() - float(open(p).read().strip()) < 45) else 1)\""]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
 
   frontend:
     build:
@@ -70,6 +117,15 @@ services:
     depends_on:
       api:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:80/"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
 
 volumes:
   pgdata:
+    driver: local
+  storage_data:
+    driver: local

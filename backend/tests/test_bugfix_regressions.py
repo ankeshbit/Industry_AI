@@ -7,6 +7,7 @@ import io
 
 import pytest
 
+from backend.app.config import settings
 from backend.app.services.inference_service import MODEL_PATHS
 from backend.app.models.auth import RefreshToken
 from backend.app.models.dataset import ColumnMapping
@@ -297,13 +298,14 @@ def test_quality_score_flags_physically_invalid_values(client, tenant_fixture):
 
 
 def test_models_endpoint_matches_model_cards(client):
-    """Seeded evaluation metrics were unsourced numbers (PR-AUC 0.760 etc.) that contradicted the model cards."""
+    """Seeded evaluation metrics must match the authoritative Stage 3 v3.0.0 model card figures (Section 7C)."""
     models = {m["registry_name"]: m for m in client.get("/api/v1/models").json()}
     def metric(name, metric_name):
         return next(e for e in models[name]["reference_evaluations"] if e["metric_name"] == metric_name)
-    assert metric("ai4i_failure_clf_notype", "PR-AUC")["metric_value"] == 0.7734
-    assert metric("ai4i_failure_clf_notype", "ROC-AUC")["metric_value"] == 0.9763
-    assert metric("ai4i_failure_clf_typed", "PR-AUC")["metric_value"] == 0.7753
+    assert metric("ai4i_failure_clf_notype", "PR-AUC")["metric_value"] == 0.7382
+    assert metric("ai4i_failure_clf_notype", "ROC-AUC")["metric_value"] == 0.9716
+    assert metric("ai4i_failure_clf_typed", "PR-AUC")["metric_value"] == 0.7617
+    assert metric("ai4i_failure_clf_typed", "ROC-AUC")["metric_value"] == 0.9688
     # the cards publish no confidence intervals; none may be invented
     assert all(e["ci_low"] is None for m in models.values() for e in m["reference_evaluations"])
 
@@ -405,3 +407,129 @@ def test_claim_is_compare_and_set(client, tenant_fixture, db_session):
         db_session.query = real_query
     db_session.refresh(job)
     assert job.claimed_by == "other-worker" and job.attempt == 1
+
+
+def test_machine_datasets_includes_machine_id_and_current_version_id(client, tenant_fixture):
+    """GET /machines/{id}/datasets must expose machine_id and current_version_id for frontend filtering and preview."""
+    mach_id, ds_id, vid = create_machine_and_dataset(client, tenant_fixture, name="Contract Check DS")
+    res = client.get(f"/api/v1/machines/{mach_id}/datasets", headers=tenant_fixture["headers"])
+    assert res.status_code == 200
+    items = res.json()
+    assert len(items) == 1
+    item = items[0]
+    assert item["id"] == ds_id
+    assert item["machine_id"] == mach_id
+    assert item["current_version_id"] == vid
+    assert item["latest_status"] == "VALIDATED"
+    assert item["latest_row_count"] == 5
+
+
+def test_pipeline_profile_template_alias_and_profiles(client):
+    """Sample CSV download endpoint must support both profile IDs and the frontend template alias."""
+    r1 = client.get("/api/v1/pipeline-profiles/AI4I_2020_PREDICTIVE_MAINTENANCE/template")
+    assert r1.status_code == 200
+    assert "Air temperature" in r1.text or "air_temperature" in r1.text
+
+    r2 = client.get("/api/v1/pipeline-profiles/ai4i_failure_no_type/template")
+    assert r2.status_code == 200
+
+
+def test_email_service_refuses_dev_outbox_in_production(monkeypatch):
+    """In production without SMTP_HOST, send_password_reset_email must fail closed instead of faking delivery."""
+    from backend.app.services import email_service
+    monkeypatch.setattr(settings, "APP_ENV", "production")
+    monkeypatch.setattr(settings, "SMTP_HOST", "")
+    assert email_service.send_password_reset_email("user@example.com", "tok1234567890abcdef") is False
+
+
+def test_supabase_token_preserves_email_confirmed_at(client, db_session, monkeypatch):
+    """_verify_supabase_token must retain email_confirmed_at so verified Supabase users can link to local accounts."""
+    import time
+    import jwt as pyjwt
+    from backend.app.models.auth import Organisation, User
+    from backend.app.services.auth_service import hash_password
+
+    monkeypatch.setattr(settings, "SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setattr(settings, "SUPABASE_JWT_SECRET", "sb-secret-test-key-1234567890123456")
+    monkeypatch.setattr(settings, "SUPABASE_ANON_KEY", "sb-anon-key")
+
+    org = Organisation(name="Link Test Org", slug="link-test-org", status="ACTIVE")
+    db_session.add(org)
+    db_session.flush()
+    user = User(
+        organisation_id=org.id,
+        email="verified.link@example.com",
+        full_name="Verified Link User",
+        password_hash=hash_password("LocalStrongPassword123!"),
+        role="ENGINEER",
+        is_active=True,
+    )
+    db_session.add(user)
+    db_session.commit()
+
+    now = int(time.time())
+    token = pyjwt.encode(
+        {
+            "sub": user.id,
+            "email": "verified.link@example.com",
+            "email_confirmed_at": "2026-01-01T00:00:00Z",
+            "aud": "authenticated",
+            "iat": now,
+            "exp": now + 3600,
+        },
+        settings.SUPABASE_JWT_SECRET,
+        algorithm="HS256",
+    )
+    res = client.get("/api/v1/users/me", headers={"Authorization": f"Bearer {token}"})
+    assert res.status_code == 200
+    assert res.json()["email"] == "verified.link@example.com"
+
+
+def test_org_admin_user_and_organisation_management(client, tenant_fixture):
+    """ORG_ADMIN can inspect/update organisation settings and create/update/deactivate team members."""
+    headers = tenant_fixture["headers"]
+
+    org_get = client.get("/api/v1/organisation", headers=headers)
+    assert org_get.status_code == 200
+
+    org_patch = client.patch(
+        "/api/v1/organisation",
+        json={"name": "Acme Precision Updated", "timezone": "America/New_York"},
+        headers=headers,
+    )
+    assert org_patch.status_code == 200
+    assert org_patch.json()["organisation"]["name"] == "Acme Precision Updated"
+
+    create_u = client.post(
+        "/api/v1/users",
+        json={
+            "email": "team.analyst@acmeprecision.com",
+            "full_name": "Alex Analyst",
+            "role": "ANALYST",
+            "password": "AnalystSecurePassword123!",
+        },
+        headers=headers,
+    )
+    assert create_u.status_code == 201
+    new_user_id = create_u.json()["id"]
+
+    users_list = client.get("/api/v1/users", headers=headers).json()
+    assert any(u["email"] == "team.analyst@acmeprecision.com" for u in users_list)
+
+    patch_u = client.patch(
+        f"/api/v1/users/{new_user_id}",
+        json={"role": "ENGINEER", "is_active": False},
+        headers=headers,
+    )
+    assert patch_u.status_code == 200
+    assert patch_u.json()["user"]["role"] == "ENGINEER"
+    assert patch_u.json()["user"]["is_active"] is False
+
+
+def test_worker_module_runs_cleanly(monkeypatch, tmp_path):
+    """Worker startup must not crash on configuration validation or Windows heartbeat path."""
+    from backend.app import worker
+    hb_file = tmp_path / "worker_hb.txt"
+    monkeypatch.setattr(worker, "HEARTBEAT_FILE", hb_file)
+    worker.run_worker_loop(worker_id="test-worker", poll_interval=0.01, max_iterations=1)
+    assert hb_file.exists()

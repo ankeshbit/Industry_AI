@@ -76,7 +76,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ onSuccess, initialView = '
       }
     } catch (err: any) {
       if (err.code === 'MULTI_ORG_DISABLED') {
-        setError('Multi-organisation registration is disabled in single-organisation mode (MS1). An organisation already exists.');
+        setError('Multi-organisation registration is disabled in single-organisation mode. An organisation already exists.');
       } else if (err.code === 'ACCOUNT_LOCKED') {
         setError(err.message || 'Account locked for 15 minutes due to repeated failed logins.');
       } else if (err.code === 'TOKEN_REVOKED') {

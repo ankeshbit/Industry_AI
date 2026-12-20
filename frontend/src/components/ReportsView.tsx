@@ -77,8 +77,8 @@ export const ReportsView: React.FC = () => {
         high_risk_records: report.summary?.risk_distribution?.HIGH ?? 0,
         medium_risk_records: report.summary?.risk_distribution?.MEDIUM ?? 0,
         low_risk_records: report.summary?.risk_distribution?.LOW ?? 0,
-        operational_decision_threshold: 0.0100,
-        cost_ratio: '10:1 (CFN=10, CFP=1)',
+        operational_decision_threshold: report.summary?.threshold_used ?? 0.01,
+        cost_ratio: '50:1 (Missed failure cost 50x false alarm)',
         time_horizon: 'NO_IMPLIED_TIME_HORIZON',
       },
       provenance: {
@@ -108,7 +108,7 @@ export const ReportsView: React.FC = () => {
         average_precision: '0.76165 ± 0.05263',
         roc_auc: '0.9701 ± 0.0102',
         brier_score: '0.0118 ± 0.0016',
-        cost_ratio: '10:1 (Cost of missed failure vs false alarm)',
+        cost_ratio: '50:1 (Cost of missed failure vs false alarm)',
       },
       historical_test_benchmark: {
         status: 'REFERENCE_ONLY',
@@ -235,6 +235,25 @@ export const ReportsView: React.FC = () => {
                             View Summary
                           </button>
                           <button
+                            onClick={async () => {
+                              try {
+                                const blob = await api.analyses.exportPredictions(report.id, 'csv');
+                                const url = URL.createObjectURL(blob);
+                                const a = document.createElement('a');
+                                a.href = url;
+                                a.download = `industria_predictions_${report.id.slice(0, 8)}.csv`;
+                                a.click();
+                                URL.revokeObjectURL(url);
+                              } catch {
+                                alert('Unable to download CSV predictions.');
+                              }
+                            }}
+                            className="px-2.5 py-1 rounded-lg border border-slate-200 hover:bg-slate-100 text-slate-700 text-xs font-medium transition-colors flex items-center gap-1"
+                          >
+                            <Download className="w-3.5 h-3.5 text-slate-500" />
+                            CSV
+                          </button>
+                          <button
                             onClick={() => handleDownloadAnalysisJSON(report)}
                             className="px-3 py-1 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold transition-colors flex items-center gap-1 shadow-xs"
                           >
@@ -342,7 +361,9 @@ export const ReportsView: React.FC = () => {
                   <span className="text-lg font-bold text-slate-900">{((activeReport.summary?.total_rows ?? 0)).toLocaleString()}</span>
                 </div>
                 <div className="p-3 bg-rose-50/50 rounded-xl border border-rose-200">
-                  <span className="text-rose-600 block text-[10px]">High Risk Points (p ≥ 1.0%)</span>
+                  <span className="text-rose-600 block text-[10px]">
+                    High Risk Points (p ≥ {((activeReport.summary?.threshold_used ?? 0.01) * 100).toFixed(1)}%)
+                  </span>
                   <span className="text-lg font-bold text-rose-700">{activeReport.summary?.risk_distribution?.HIGH ?? 0}</span>
                 </div>
               </div>
@@ -350,7 +371,7 @@ export const ReportsView: React.FC = () => {
               <div className="p-4 bg-slate-50 rounded-xl border border-slate-200/90 space-y-2">
                 <span className="font-bold text-slate-800 block">Executive Maintenance Summary:</span>
                 <p className="text-slate-600 leading-relaxed">
-                  Of the {((activeReport.summary?.total_rows ?? 0)).toLocaleString()} operating points evaluated, {activeReport.summary?.risk_distribution?.HIGH ?? 0} records breached the 1.0% operational decision threshold. These points correlate with elevated tool wear and motor torque loads.
+                  Of the {((activeReport.summary?.total_rows ?? 0)).toLocaleString()} operating points evaluated, {activeReport.summary?.risk_distribution?.HIGH ?? 0} records breached the {((activeReport.summary?.threshold_used ?? 0.01) * 100).toFixed(1)}% operational decision threshold. These points correlate with elevated tool wear and motor torque loads.
                 </p>
               </div>
 

@@ -237,7 +237,14 @@ def login_user(db: Session, email: str, password: str) -> dict:
 def rotate_refresh_token(db: Session, token_string: str) -> dict:
     """
     Rotates a refresh token family. If token reuse is detected, revokes the entire family (AC-SEC-1).
+    Always verifies the raw token secret against its stored hash before inspecting reuse or revoking.
     """
+    if not token_string or not isinstance(token_string, str):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={"error": {"code": "INVALID_TOKEN", "message": "Malformed refresh token."}}
+        )
+
     try:
         rf_id, raw_token = token_string.split(":", 1)
     except ValueError:
@@ -246,11 +253,25 @@ def rotate_refresh_token(db: Session, token_string: str) -> dict:
             detail={"error": {"code": "INVALID_TOKEN", "message": "Malformed refresh token."}}
         )
 
+    if not rf_id or not raw_token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={"error": {"code": "INVALID_TOKEN", "message": "Malformed refresh token."}}
+        )
+
     rf = db.query(RefreshToken).filter(RefreshToken.id == rf_id).first()
     if not rf:
+        verify_password(raw_token, _DUMMY_HASH)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail={"error": {"code": "INVALID_TOKEN", "message": "Refresh token not found."}}
+        )
+
+    # Verify token hash BEFORE reuse detection so knowing rf_id alone cannot revoke a family
+    if not verify_password(raw_token, rf.token_hash):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={"error": {"code": "INVALID_TOKEN", "message": "Invalid refresh token."}}
         )
 
     # Token reuse detection: if already revoked, revoke all tokens in family
@@ -267,13 +288,6 @@ def rotate_refresh_token(db: Session, token_string: str) -> dict:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail={"error": {"code": "TOKEN_EXPIRED", "message": "Refresh token has expired."}}
-        )
-
-    # Verify token hash
-    if not verify_password(raw_token, rf.token_hash):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail={"error": {"code": "INVALID_TOKEN", "message": "Invalid refresh token."}}
         )
 
     user = rf.user
@@ -298,6 +312,40 @@ def rotate_refresh_token(db: Session, token_string: str) -> dict:
         "expires_in": expires_in,
         "refresh_token": new_token_str
     }
+
+
+def revoke_refresh_token(db: Session, token_string: str) -> None:
+    """
+    Verifies the supplied refresh token against its stored Argon2id hash and revokes
+    only that refresh token record.
+    - Prevents session revocation via token identifier alone.
+    - Handles malformed, invalid, expired, and already-revoked tokens safely and idempotently.
+    - Leaves unrelated sessions belonging to the same user untouched.
+    """
+    if not token_string or not isinstance(token_string, str) or ":" not in token_string:
+        return
+
+    rf_id, raw_token = token_string.split(":", 1)
+    if not rf_id or not raw_token:
+        return
+
+    rf = db.query(RefreshToken).filter(RefreshToken.id == rf_id).first()
+    if not rf:
+        verify_password(raw_token, _DUMMY_HASH)
+        return
+
+    if not verify_password(raw_token, rf.token_hash):
+        return
+
+    now = datetime.utcnow()
+    if rf.revoked_at is not None or rf.expires_at < now:
+        return
+
+    db.query(RefreshToken).filter(
+        RefreshToken.id == rf.id,
+        RefreshToken.revoked_at.is_(None),
+    ).update({"revoked_at": now}, synchronize_session=False)
+    db.commit()
 
 # ---------------------------------------------------------------------------
 # Rate Limiting & Password Reset Service Functions

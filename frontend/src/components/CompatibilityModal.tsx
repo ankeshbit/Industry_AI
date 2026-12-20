@@ -35,11 +35,16 @@ export const CompatibilityModal: React.FC<CompatibilityModalProps> = ({ check, o
     setLoading(true);
     try {
       const runRes = await api.analyses.run(check.id, acknowledgedCodes, limitationAck);
-      if (runRes.analysis_result_id) {
-        const fullResult = await api.analyses.get(runRes.analysis_result_id);
+      let resultId = runRes.analysis_result_id;
+      if (!resultId && runRes.job_id) {
+        const finishedJob = await api.jobs.pollUntilComplete(runRes.job_id);
+        resultId = finishedJob.analysis_result_id;
+      }
+      if (resultId) {
+        const fullResult = await api.analyses.get(resultId);
         onAnalysisStarted(fullResult);
       } else {
-        setError(`Analysis did not complete (job status: ${runRes.status}). Please check the job queue and retry.`);
+        setError(`Analysis did not complete (job status: ${runRes.status}). Please check the processing queue and retry.`);
       }
     } catch (err: any) {
       setError(err.message || 'Failed to start inference analysis.');

@@ -8,6 +8,7 @@ import sqlite3
 from contextvars import ContextVar
 from typing import Generator, Optional
 import uuid
+from urllib.parse import urlparse
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import declarative_base, sessionmaker, Session
 from sqlalchemy.engine import Engine
@@ -16,17 +17,42 @@ from backend.app.config import settings
 # Thread-local / ContextVar for tenant isolation (PRD v1.2 §8.1)
 current_tenant_id: ContextVar[Optional[uuid.UUID]] = ContextVar("current_tenant_id", default=None)
 
+
+def normalize_database_url(raw_url: str) -> str:
+    """Normalizes postgres:// and postgresql:// URLs to use psycopg2."""
+    if raw_url.startswith("postgres://"):
+        return raw_url.replace("postgres://", "postgresql+psycopg2://", 1)
+    if raw_url.startswith("postgresql://") and not raw_url.startswith("postgresql+"):
+        return raw_url.replace("postgresql://", "postgresql+psycopg2://", 1)
+    return raw_url
+
+
+def build_connect_args(database_url: str) -> dict:
+    """Builds dialect-appropriate connection arguments for SQLite, local Postgres, and cloud Postgres."""
+    if database_url.startswith("sqlite"):
+        return {"check_same_thread": False}
+
+    args: dict = {}
+    if "sslmode=" not in database_url.lower():
+        parsed = urlparse(database_url)
+        host = (parsed.hostname or "").lower()
+        is_local_host = host in ("localhost", "127.0.0.1", "::1", "db", "postgres")
+        if "neon.tech" in host or (settings.APP_ENV == "production" and not is_local_host):
+            args["sslmode"] = "require"
+        elif not is_local_host:
+            args["sslmode"] = "prefer"
+    return args
+
+
 # Engine setup
-connect_args = {}
+connect_args = build_connect_args(settings.DATABASE_URL)
 engine_kwargs = {
     "pool_pre_ping": True,
     "echo": False,
 }
 
-if settings.DATABASE_URL.startswith("sqlite"):
-    connect_args["check_same_thread"] = False
-else:
-    # Neon PostgreSQL configuration with serverless pooling & SSL support (PRD v1.2 §12)
+if not settings.DATABASE_URL.startswith("sqlite"):
+    # PostgreSQL configuration with pooling & SSL support (PRD v1.2 §12)
     # - pool_pre_ping: validates connections on checkout (handles cold-starts and compute resumes)
     # - pool_recycle: proactively recycles idle connections before PgBouncer timeouts
     # - pool_size / max_overflow: bounds client connections for serverless compute limits
@@ -36,8 +62,6 @@ else:
         "pool_recycle": 300,
         "pool_timeout": 30,
     })
-    if "sslmode=" not in settings.DATABASE_URL.lower():
-        connect_args["sslmode"] = "require"
 
 engine = create_engine(
     settings.DATABASE_URL,

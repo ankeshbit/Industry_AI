@@ -87,14 +87,28 @@ Industry_AI/
 
 ## 4. Running the Platform
 
-### Option A: Local Development Setup
+### Option A: Local Development Setup (Windows 11)
 
+#### Quick Start (Recommended — Single Command)
+Double-click `start_local.bat` or run the PowerShell launcher from the repository root:
+```powershell
+.\start_local.ps1
+```
+This script verifies ML artifacts, runs pending Alembic migrations and database seeds, launches the FastAPI backend (`http://127.0.0.1:8000`), starts the background worker, and opens the Vite frontend dev server (`http://localhost:3000`).
+
+#### Manual Startup
 #### 1. Backend & ML Environment
 Activate the virtual environment and install dependencies:
 ```powershell
 # Windows
 .venv\Scripts\Activate.ps1
 pip install -r backend/requirements.txt
+```
+
+Run database migrations and seed reference data:
+```powershell
+alembic upgrade head
+python -m backend.app.seed
 ```
 
 Run the backend API server:
@@ -120,15 +134,20 @@ npm run dev
 
 ### Option B: Docker Compose (Full Stack)
 
-> **Prerequisite:** the reference model files (`ml/artifacts/models/*.joblib`) are gitignored. Place `ai4i2020.csv` in `ml/datasets/raw/` and run `python ml/experiments/run_baseline_experiments.py` *before* `docker compose up --build`, otherwise the image has no models and analyses fail with `Model artifact not found`.
+The Docker Compose configuration orchestrates PostgreSQL, an idempotent schema migration runner (`alembic upgrade head && python -m backend.app.seed`), the FastAPI REST API, the background job worker, and the Nginx frontend reverse proxy.
 
-To run the complete production-like stack (PostgreSQL, Backend API, Worker, and Frontend Nginx):
+Production model artifacts (`production_m2_config_a.joblib` and `production_m2_config_b.joblib`) are automatically verified and provisioned inside the container build.
+
+To build and run the full stack:
 ```bash
 docker compose up --build
 ```
-- Web Application: `http://localhost:3000`
-- API & Docs: `http://localhost:8000/docs`
+- Web Application & Ingress: `http://localhost:3000`
+- API & Interactive Docs: `http://localhost:8000/docs`
+- Health Liveness & Readiness Probes: `http://localhost:8000/health/ready`
 - Database: PostgreSQL on port 5432
+
+For production hardening, cloud deployments, zero-downtime database migrations, and disaster recovery procedures, refer to the [Production Deployment & Operations Guide](file:///docs/DEPLOYMENT.md).
 
 ---
 

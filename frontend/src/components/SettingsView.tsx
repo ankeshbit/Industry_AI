@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { api, Machine, User } from '../api';
+import { api, Machine, User, OrgUser, OrganisationDetails } from '../api';
 import { 
   Building2, 
   Cpu, 
@@ -30,6 +30,23 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ currentUser, onSelec
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState<'equipment' | 'tenant' | 'database' | 'governance'>('equipment');
 
+  const isOrgAdmin = currentUser.role === 'ORG_ADMIN';
+  const canManageMachines = currentUser.role === 'ORG_ADMIN' || currentUser.role === 'ENGINEER';
+
+  // Team & Organisation Management State (ORG_ADMIN)
+  const [orgUsers, setOrgUsers] = useState<OrgUser[]>([]);
+  const [orgDetails, setOrgDetails] = useState<OrganisationDetails | null>(null);
+  const [orgNameEdit, setOrgNameEdit] = useState(currentUser.organisation.name);
+  const [orgTimezoneEdit, setOrgTimezoneEdit] = useState('UTC');
+  const [orgNotice, setOrgNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [teamNotice, setTeamNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [showInviteModal, setShowInviteModal] = useState(false);
+  const [inviteEmail, setInviteEmail] = useState('');
+  const [inviteFullName, setInviteFullName] = useState('');
+  const [invitePassword, setInvitePassword] = useState('');
+  const [inviteRole, setInviteRole] = useState<'ENGINEER' | 'ANALYST' | 'VIEWER' | 'ORG_ADMIN'>('ENGINEER');
+  const [inviting, setInviting] = useState(false);
+
   // New Machine Modal
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [assetTag, setAssetTag] = useState('');
@@ -49,6 +66,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ currentUser, onSelec
       ]);
       setMachines(machs);
       setCategories(cats);
+      if (isOrgAdmin) {
+        try {
+          const [usersList, orgInfo] = await Promise.all([
+            api.users.list(),
+            api.users.getOrganisation(),
+          ]);
+          setOrgUsers(usersList);
+          setOrgDetails(orgInfo);
+          setOrgNameEdit(orgInfo.name);
+          setOrgTimezoneEdit(orgInfo.timezone || 'UTC');
+        } catch {
+          // Non-admin or restricted session
+        }
+      }
     } catch (e) {
       console.error('Failed to load machine data:', e);
     } finally {
@@ -96,6 +127,67 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ currentUser, onSelec
     }
   };
 
+  const handleSaveOrg = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setOrgNotice(null);
+    try {
+      const res = await api.users.updateOrganisation({
+        name: orgNameEdit.trim(),
+        timezone: orgTimezoneEdit.trim() || 'UTC',
+      });
+      setOrgDetails(res.organisation);
+      setOrgNotice({ type: 'success', text: 'Organisation settings saved.' });
+    } catch (err: any) {
+      setOrgNotice({ type: 'error', text: err?.message || 'Failed to update organisation settings.' });
+    }
+  };
+
+  const handleInviteUser = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setTeamNotice(null);
+    setInviting(true);
+    try {
+      await api.users.create({
+        email: inviteEmail.trim(),
+        full_name: inviteFullName.trim(),
+        role: inviteRole,
+        password: invitePassword || undefined,
+      });
+      setShowInviteModal(false);
+      setInviteEmail('');
+      setInviteFullName('');
+      setInvitePassword('');
+      setInviteRole('ENGINEER');
+      setTeamNotice({ type: 'success', text: 'Team member added to organisation.' });
+      await loadData();
+    } catch (err: any) {
+      setTeamNotice({ type: 'error', text: err?.message || 'Failed to add team member.' });
+    } finally {
+      setInviting(false);
+    }
+  };
+
+  const handleUpdateUser = async (userId: string, patch: { role?: string; is_active?: boolean }) => {
+    setTeamNotice(null);
+    try {
+      await api.users.update(userId, patch);
+      setTeamNotice({ type: 'success', text: 'User permissions updated.' });
+      await loadData();
+    } catch (err: any) {
+      setTeamNotice({ type: 'error', text: err?.message || 'Failed to update user.' });
+    }
+  };
+
+  const roleDescription = (role: string) => {
+    switch (role) {
+      case 'ORG_ADMIN': return 'Full administrative access';
+      case 'ENGINEER': return 'Equipment, datasets & analysis access';
+      case 'ANALYST': return 'Datasets, analysis & report access';
+      case 'VIEWER': return 'Read-only workspace access';
+      default: return 'Standard workspace access';
+    }
+  };
+
   return (
     <div className="space-y-6">
       {/* Top Header */}
@@ -139,7 +231,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ currentUser, onSelec
             }`}
           >
             <Database className="w-3.5 h-3.5 text-emerald-600" />
-            Infrastructure & DB
+            Platform Status
           </button>
           <button
             onClick={() => setActiveTab('governance')}
@@ -171,12 +263,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ currentUser, onSelec
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
               </button>
-              <button
-                onClick={() => setShowCreateModal(true)}
-                className="bg-sky-600 hover:bg-sky-700 text-white font-medium px-3.5 py-1.5 rounded-lg text-xs transition-colors flex items-center gap-1.5 shadow-sm"
-              >
-                <Plus className="w-4 h-4" /> Register New Asset
-              </button>
+              {canManageMachines && (
+                <button
+                  onClick={() => setShowCreateModal(true)}
+                  className="bg-sky-600 hover:bg-sky-700 text-white font-medium px-3.5 py-1.5 rounded-lg text-xs transition-colors flex items-center gap-1.5 shadow-sm"
+                >
+                  <Plus className="w-4 h-4" /> Register New Asset
+                </button>
+              )}
             </div>
           </div>
 
@@ -234,15 +328,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ currentUser, onSelec
                           )}
                         </td>
                         <td className="px-5 py-3.5 text-right space-x-2">
-                          {!m.archived_at && onSelectMachineForUpload && (
+                          {!m.archived_at && onSelectMachineForUpload && currentUser.role !== 'VIEWER' && (
                             <button
                               onClick={() => onSelectMachineForUpload(m.id)}
                               className="bg-sky-50 hover:bg-sky-100 text-sky-700 border border-sky-200 px-2.5 py-1 rounded text-[11px] font-medium transition-colors inline-flex items-center gap-1"
                             >
-                              <UploadCloud className="w-3.5 h-3.5" /> Ingest CSV
+                              <UploadCloud className="w-3.5 h-3.5" /> Upload CSV
                             </button>
                           )}
-                          {!m.archived_at && (
+                          {!m.archived_at && canManageMachines && (
                             <button
                               onClick={() => handleArchive(m.id, m.asset_tag)}
                               className="text-slate-400 hover:text-rose-600 p-1 rounded hover:bg-rose-50 transition-colors"
@@ -264,63 +358,250 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ currentUser, onSelec
 
       {/* TAB 2: TENANT & USERS */}
       {activeTab === 'tenant' && (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-          <div className="bg-white border border-slate-200 rounded-xl p-5 shadow-sm space-y-4">
-            <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
-              <Building2 className="w-4 h-4 text-sky-600" />
-              Plant Organization Profile
-            </h3>
-            <div className="space-y-3 text-xs">
-              <div className="p-3 bg-slate-50 rounded-lg border border-slate-200/80">
-                <div className="text-slate-500 text-[11px]">Organization Name</div>
-                <div className="text-sm font-bold text-slate-900 mt-0.5">{currentUser.organisation.name}</div>
-              </div>
-              <div className="p-3 bg-slate-50 rounded-lg border border-slate-200/80">
-                <div className="text-slate-500 text-[11px]">Organization Identifier (Tenant ID)</div>
-                <div className="font-mono text-slate-700 mt-0.5 break-all">{currentUser.organisation.id}</div>
-              </div>
-              <div className="p-3 bg-slate-50 rounded-lg border border-slate-200/80">
-                <div className="text-slate-500 text-[11px]">Deployment Mode</div>
-                <div className="font-semibold text-slate-800 mt-0.5">Dedicated Cloud SaaS Environment</div>
-                <p className="text-[11px] text-slate-500 mt-1">
-                  Tenant data isolation enforced at organizational workspace and asset boundaries.
-                </p>
+        <div className="space-y-6">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+            <div className="bg-white border border-slate-200 rounded-xl p-5 shadow-sm space-y-4">
+              <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                <Building2 className="w-4 h-4 text-sky-600" />
+                Plant Organization Profile
+              </h3>
+              {isOrgAdmin ? (
+                <form onSubmit={handleSaveOrg} className="space-y-3 text-xs">
+                  {orgNotice && (
+                    <div className={`p-2.5 rounded-lg border text-xs ${
+                      orgNotice.type === 'success'
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                        : 'bg-rose-50 border-rose-200 text-rose-700'
+                    }`}>
+                      {orgNotice.text}
+                    </div>
+                  )}
+                  <div>
+                    <label className="block text-slate-500 text-[11px] mb-1">Organization Name</label>
+                    <input
+                      type="text"
+                      required
+                      value={orgNameEdit}
+                      onChange={(e) => setOrgNameEdit(e.target.value)}
+                      className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 font-semibold focus:outline-none focus:border-sky-500 focus:bg-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-slate-500 text-[11px] mb-1">Timezone</label>
+                    <input
+                      type="text"
+                      value={orgTimezoneEdit}
+                      onChange={(e) => setOrgTimezoneEdit(e.target.value)}
+                      className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 font-mono focus:outline-none focus:border-sky-500 focus:bg-white"
+                    />
+                  </div>
+                  <div className="p-3 bg-slate-50 rounded-lg border border-slate-200/80">
+                    <div className="text-slate-500 text-[11px]">Organization Identifier</div>
+                    <div className="font-mono text-slate-700 mt-0.5 break-all">{orgDetails?.id || currentUser.organisation.id}</div>
+                  </div>
+                  <button
+                    type="submit"
+                    className="bg-sky-600 hover:bg-sky-700 text-white font-semibold px-3.5 py-1.5 rounded-lg text-xs transition-colors"
+                  >
+                    Save Organisation Settings
+                  </button>
+                </form>
+              ) : (
+                <div className="space-y-3 text-xs">
+                  <div className="p-3 bg-slate-50 rounded-lg border border-slate-200/80">
+                    <div className="text-slate-500 text-[11px]">Organization Name</div>
+                    <div className="text-sm font-bold text-slate-900 mt-0.5">{currentUser.organisation.name}</div>
+                  </div>
+                  <div className="p-3 bg-slate-50 rounded-lg border border-slate-200/80">
+                    <div className="text-slate-500 text-[11px]">Organization Identifier</div>
+                    <div className="font-mono text-slate-700 mt-0.5 break-all">{currentUser.organisation.id}</div>
+                  </div>
+                  <div className="p-3 bg-slate-50 rounded-lg border border-slate-200/80">
+                    <div className="text-slate-500 text-[11px]">Workspace Isolation</div>
+                    <div className="font-semibold text-slate-800 mt-0.5">Active Tenant Boundary</div>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="bg-white border border-slate-200 rounded-xl p-5 shadow-sm space-y-4">
+              <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                <KeyRound className="w-4 h-4 text-sky-600" />
+                Signed-In Account
+              </h3>
+              <div className="space-y-3 text-xs">
+                <div className="p-3 bg-slate-50 rounded-lg border border-slate-200/80">
+                  <div className="text-slate-500 text-[11px]">Full Name</div>
+                  <div className="text-sm font-bold text-slate-900 mt-0.5">{currentUser.full_name}</div>
+                </div>
+                <div className="p-3 bg-slate-50 rounded-lg border border-slate-200/80">
+                  <div className="text-slate-500 text-[11px]">Email Address</div>
+                  <div className="font-mono text-slate-700 mt-0.5">{currentUser.email}</div>
+                </div>
+                <div className="p-3 bg-slate-50 rounded-lg border border-slate-200/80">
+                  <div className="text-slate-500 text-[11px]">Security Role & Access Tier</div>
+                  <div className="flex items-center gap-2 mt-1">
+                    <span className="px-2.5 py-1 rounded text-xs font-bold bg-amber-50 text-amber-800 border border-amber-200 font-mono">
+                      {currentUser.role}
+                    </span>
+                    <span className="text-[11px] text-slate-500">{roleDescription(currentUser.role)}</span>
+                  </div>
+                </div>
+                <div className="p-3 bg-slate-50 rounded-lg border border-slate-200/80">
+                  <div className="text-slate-500 text-[11px]">Credential Security</div>
+                  <div className="font-semibold text-slate-800 mt-0.5 flex items-center gap-1.5">
+                    <Lock className="w-3.5 h-3.5 text-emerald-600" />
+                    Password protection & session revocation enabled
+                  </div>
+                </div>
               </div>
             </div>
           </div>
 
-          <div className="bg-white border border-slate-200 rounded-xl p-5 shadow-sm space-y-4">
-            <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
-              <KeyRound className="w-4 h-4 text-sky-600" />
-              Authenticated Engineer Account
-            </h3>
-            <div className="space-y-3 text-xs">
-              <div className="p-3 bg-slate-50 rounded-lg border border-slate-200/80">
-                <div className="text-slate-500 text-[11px]">Engineer Name</div>
-                <div className="text-sm font-bold text-slate-900 mt-0.5">{currentUser.full_name}</div>
-              </div>
-              <div className="p-3 bg-slate-50 rounded-lg border border-slate-200/80">
-                <div className="text-slate-500 text-[11px]">Email Address</div>
-                <div className="font-mono text-slate-700 mt-0.5">{currentUser.email}</div>
-              </div>
-              <div className="p-3 bg-slate-50 rounded-lg border border-slate-200/80">
-                <div className="text-slate-500 text-[11px]">Security Role & Access Tier</div>
-                <div className="flex items-center gap-2 mt-1">
-                  <span className="px-2.5 py-1 rounded text-xs font-bold bg-amber-50 text-amber-800 border border-amber-200 font-mono">
-                    {currentUser.role}
-                  </span>
-                  <span className="text-[11px] text-slate-500">Full administrative access</span>
+          {isOrgAdmin && (
+            <div className="bg-white border border-slate-200 rounded-xl p-5 shadow-sm space-y-4">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900">Organisation Users & Roles</h3>
+                  <p className="text-xs text-slate-500">Manage workspace members, roles, and account status.</p>
                 </div>
+                <button
+                  onClick={() => { setTeamNotice(null); setShowInviteModal(true); }}
+                  className="bg-sky-600 hover:bg-sky-700 text-white font-semibold px-3.5 py-1.5 rounded-lg text-xs transition-colors flex items-center gap-1.5"
+                >
+                  <Plus className="w-3.5 h-3.5" /> Add Team Member
+                </button>
               </div>
-              <div className="p-3 bg-slate-50 rounded-lg border border-slate-200/80">
-                <div className="text-slate-500 text-[11px]">Credential Security</div>
-                <div className="font-semibold text-slate-800 mt-0.5 flex items-center gap-1.5">
-                  <Lock className="w-3.5 h-3.5 text-emerald-600" />
-                  Enterprise standard credential security + brute force lockout protection
+
+              {teamNotice && (
+                <div className={`p-2.5 rounded-lg border text-xs ${
+                  teamNotice.type === 'success'
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                    : 'bg-rose-50 border-rose-200 text-rose-700'
+                }`}>
+                  {teamNotice.text}
                 </div>
+              )}
+
+              <div className="overflow-x-auto border border-slate-200 rounded-xl">
+                <table className="w-full text-xs text-left">
+                  <thead className="bg-slate-50 text-slate-600 uppercase tracking-wider text-[11px] font-semibold border-b border-slate-200">
+                    <tr>
+                      <th className="px-4 py-2.5">Name</th>
+                      <th className="px-4 py-2.5">Email</th>
+                      <th className="px-4 py-2.5">Role</th>
+                      <th className="px-4 py-2.5">Status</th>
+                      <th className="px-4 py-2.5 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {orgUsers.map((u) => (
+                      <tr key={u.id} className="hover:bg-slate-50/60">
+                        <td className="px-4 py-3 font-semibold text-slate-900">{u.full_name}</td>
+                        <td className="px-4 py-3 font-mono text-slate-600">{u.email}</td>
+                        <td className="px-4 py-3">
+                          <select
+                            value={u.role}
+                            onChange={(e) => handleUpdateUser(u.id, { role: e.target.value })}
+                            className="bg-slate-50 border border-slate-200 rounded-lg px-2 py-1 text-xs font-mono text-slate-800"
+                          >
+                            <option value="ORG_ADMIN">ORG_ADMIN</option>
+                            <option value="ENGINEER">ENGINEER</option>
+                            <option value="ANALYST">ANALYST</option>
+                            <option value="VIEWER">VIEWER</option>
+                          </select>
+                        </td>
+                        <td className="px-4 py-3">
+                          <span className={`px-2 py-0.5 rounded text-[10px] font-bold border ${
+                            u.is_active
+                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                              : 'bg-slate-100 text-slate-500 border-slate-200'
+                          }`}>
+                            {u.is_active ? 'ACTIVE' : 'INACTIVE'}
+                          </span>
+                        </td>
+                        <td className="px-4 py-3 text-right">
+                          <button
+                            onClick={() => handleUpdateUser(u.id, { is_active: !u.is_active })}
+                            className={`px-2.5 py-1 rounded-lg border text-[11px] font-semibold transition-colors ${
+                              u.is_active
+                                ? 'border-rose-200 text-rose-700 hover:bg-rose-50'
+                                : 'border-emerald-200 text-emerald-700 hover:bg-emerald-50'
+                            }`}
+                          >
+                            {u.is_active ? 'Deactivate' : 'Reactivate'}
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
             </div>
-          </div>
+          )}
+
+          {showInviteModal && (
+            <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4 z-50">
+              <div className="bg-white border border-slate-200 rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-4">
+                <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+                  <h3 className="text-base font-bold text-slate-900">Add Team Member</h3>
+                  <button onClick={() => setShowInviteModal(false)} className="text-slate-400 hover:text-slate-600 text-sm font-semibold">✕</button>
+                </div>
+                <form onSubmit={handleInviteUser} className="space-y-3 text-xs">
+                  <div>
+                    <label className="block text-slate-700 mb-1 font-semibold">Full Name</label>
+                    <input
+                      type="text"
+                      required
+                      value={inviteFullName}
+                      onChange={(e) => setInviteFullName(e.target.value)}
+                      className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-slate-700 mb-1 font-semibold">Work Email</label>
+                    <input
+                      type="email"
+                      required
+                      value={inviteEmail}
+                      onChange={(e) => setInviteEmail(e.target.value)}
+                      className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-slate-700 mb-1 font-semibold">Role</label>
+                    <select
+                      value={inviteRole}
+                      onChange={(e) => setInviteRole(e.target.value as any)}
+                      className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900"
+                    >
+                      <option value="ENGINEER">ENGINEER</option>
+                      <option value="ANALYST">ANALYST</option>
+                      <option value="VIEWER">VIEWER</option>
+                      <option value="ORG_ADMIN">ORG_ADMIN</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-slate-700 mb-1 font-semibold">Initial Password (min 12 chars)</label>
+                    <input
+                      type="password"
+                      required
+                      minLength={12}
+                      value={invitePassword}
+                      onChange={(e) => setInvitePassword(e.target.value)}
+                      className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900"
+                    />
+                  </div>
+                  <div className="flex justify-end gap-3 pt-3 border-t border-slate-100">
+                    <button type="button" onClick={() => setShowInviteModal(false)} className="text-slate-600 px-3 py-1.5 rounded-lg">Cancel</button>
+                    <button type="submit" disabled={inviting} className="bg-sky-600 hover:bg-sky-700 text-white font-semibold px-4 py-1.5 rounded-lg disabled:opacity-50">
+                      {inviting ? 'Adding...' : 'Create User'}
+                    </button>
+                  </div>
+                </form>
+              </div>
+            </div>
+          )}
         </div>
       )}
 

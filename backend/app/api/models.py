@@ -69,7 +69,9 @@ def list_models(db: Session = Depends(get_db)):
 @router.get("/pipeline-profiles/{profile_id}/template", response_class=PlainTextResponse)
 def get_profile_template(profile_id: str, db: Session = Depends(get_db)):
     """Returns downloadable CSV header template for the profile (PRD line 2007)."""
-    profile = db.query(PipelineProfile).filter(PipelineProfile.profile_id == profile_id).first()
+    # Support user-friendly / legacy alias used by frontend sample download
+    resolved_id = "ai4i_failure_with_type" if profile_id == "AI4I_2020_PREDICTIVE_MAINTENANCE" else profile_id
+    profile = db.query(PipelineProfile).filter(PipelineProfile.profile_id == resolved_id).first()
     if not profile:
         raise HTTPException(status_code=404, detail="Pipeline profile not found.")
 

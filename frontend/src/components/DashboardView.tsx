@@ -84,7 +84,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const handleDownloadSample = async () => {
     setDownloadingSample(true);
     try {
-      const csv = await api.models.getTemplate('AI4I_2020_PREDICTIVE_MAINTENANCE');
+      const csv = await api.models.getTemplate('ai4i_failure_with_type');
       const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
