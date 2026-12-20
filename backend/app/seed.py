@@ -6,6 +6,7 @@ Seeds machine categories, pipeline profiles, model artifacts, and evaluation bas
 import json
 import logging
 from sqlalchemy.orm import Session
+from backend.app.config import settings
 from backend.app.models.machine import MachineCategory
 from backend.app.models.compatibility import PipelineProfile
 from backend.app.models.model import ModelVersion, ModelEvaluation
@@ -134,6 +135,22 @@ CARD_EVALUATIONS = {
 }
 
 
+def _resolve_provisioned_sha256(metadata_filename: str, fallback_sha256: str) -> str:
+    """Reads provisioned artifact SHA-256 metadata when available so seeded registry hashes stay valid across OS builds."""
+    meta_path = settings.BASE_DIR / "ml" / "artifacts" / "models" / metadata_filename
+    if meta_path.exists():
+        try:
+            with open(meta_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                candidate = data.get("artifact_sha256")
+                if isinstance(candidate, str) and len(candidate) == 64:
+                    return candidate
+        except Exception as exc:
+            logger.warning("Unable to read provisioned checksum from %s: %s", meta_path, exc)
+    return fallback_sha256
+
+
 def _sync_evaluations(db: Session, model_obj: ModelVersion, evals: list) -> None:
     """Make the stored REFERENCE_DATASET evaluations equal the card values (fixes already-seeded DBs too)."""
     current = db.query(ModelEvaluation).filter(
@@ -245,6 +262,15 @@ def _seed_database_impl(db: Session) -> None:
     profile_notype = db.query(PipelineProfile).filter(PipelineProfile.profile_id == "ai4i_failure_no_type").first()
     profile_typed = db.query(PipelineProfile).filter(PipelineProfile.profile_id == "ai4i_failure_with_type").first()
 
+    sha_notype = _resolve_provisioned_sha256(
+        "production_m2_config_b_metadata.json",
+        "ecc783fdd84a680a734b8ad4cb0945ca66041d86c3d5a75f680f1fd0e1a1e9df",
+    )
+    sha_typed = _resolve_provisioned_sha256(
+        "production_m2_config_a_metadata.json",
+        "ea1b170023571ab696fe4b969a053bb1a9d742e073144bba066d24585d738630",
+    )
+
     models = [
         {
             "registry_name": "ai4i_failure_clf_notype",
@@ -261,7 +287,7 @@ def _seed_database_impl(db: Session) -> None:
                 "optimal_tau": 0.01,
                 "cost_ratio": 50.0,
                 "artifact_file": "production_m2_config_b.joblib",
-                "artifact_sha256": "ecc783fdd84a680a734b8ad4cb0945ca66041d86c3d5a75f680f1fd0e1a1e9df"
+                "artifact_sha256": sha_notype,
             },
             "model_card_uri": "docs/model_cards/ai4i_failure_clf_notype.md",
             "evaluations": CARD_EVALUATIONS["NO_TYPE"],
@@ -281,7 +307,7 @@ def _seed_database_impl(db: Session) -> None:
                 "optimal_tau": 0.01,
                 "cost_ratio": 50.0,
                 "artifact_file": "production_m2_config_a.joblib",
-                "artifact_sha256": "ea1b170023571ab696fe4b969a053bb1a9d742e073144bba066d24585d738630"
+                "artifact_sha256": sha_typed,
             },
             "model_card_uri": "docs/model_cards/ai4i_failure_clf_typed.md",
             "evaluations": CARD_EVALUATIONS["WITH_TYPE"],

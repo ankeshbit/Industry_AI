@@ -244,3 +244,28 @@ def test_config_a_and_b_deterministic_inference_and_invalid_input_handling(clien
         assert exc_empty.value.detail["error"]["code"] == "E_EMPTY_DATASET"
     finally:
         csv_path.write_bytes(orig_csv_bytes)
+
+
+def test_seed_database_syncs_provisioned_metadata_checksum(db_session, monkeypatch, tmp_path):
+    """seed_database must sync ModelVersion artifact_sha256 from provisioned _metadata.json across platforms."""
+    from backend.app.seed import seed_database
+
+    fake_base = tmp_path / "repo"
+    models_dir = fake_base / "ml" / "artifacts" / "models"
+    models_dir.mkdir(parents=True)
+    linux_hash_a = "a" * 64
+    linux_hash_b = "b" * 64
+    (models_dir / "production_m2_config_a_metadata.json").write_text(
+        json.dumps({"artifact_sha256": linux_hash_a}), encoding="utf-8"
+    )
+    (models_dir / "production_m2_config_b_metadata.json").write_text(
+        json.dumps({"artifact_sha256": linux_hash_b}), encoding="utf-8"
+    )
+
+    monkeypatch.setattr(settings, "BASE_DIR", fake_base)
+    seed_database(db_session)
+
+    m_a = db_session.query(ModelVersion).filter(ModelVersion.configuration == "WITH_TYPE", ModelVersion.stage == "PRODUCTION").first()
+    m_b = db_session.query(ModelVersion).filter(ModelVersion.configuration == "NO_TYPE", ModelVersion.stage == "PRODUCTION").first()
+    assert m_a.thresholds["artifact_sha256"] == linux_hash_a
+    assert m_b.thresholds["artifact_sha256"] == linux_hash_b
