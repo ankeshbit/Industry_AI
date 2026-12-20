@@ -196,3 +196,60 @@ def test_model_selection_statistical_parity_logic():
     winner2 = max(cands_scenario_2, key=lambda x: x["ap_mean"])
     assert winner2["candidate"] == "M1"
 
+
+def test_clean_checkout_training_without_gitignored_artifacts(tmp_path, monkeypatch):
+    """
+    On a clean CI/Docker checkout, gitignored artifacts (stage3_phase2c_xgboost_report.json,
+    split_indices.json, nested_cv_indices.json) are absent. Training must still succeed
+    deterministically using committed production metadata JSONs and stratified split seeding.
+    """
+    import shutil
+    import ml.src.models.train_production_model as tpm
+
+    fake_root = tmp_path / "clean_checkout"
+    fake_models_dir = fake_root / "ml" / "artifacts" / "models"
+    fake_models_dir.mkdir(parents=True, exist_ok=True)
+    for cfg in ("a", "b"):
+        shutil.copy2(
+            MODELS_DIR / f"production_m2_config_{cfg}_metadata.json",
+            fake_models_dir / f"production_m2_config_{cfg}_metadata.json",
+        )
+
+    monkeypatch.setattr(tpm, "root_dir", fake_root)
+    monkeypatch.setattr(tpm, "MODELS_DIR", fake_models_dir)
+    monkeypatch.setattr(
+        tpm,
+        "DEFAULT_NESTED_CV_ARTIFACT_PATH",
+        fake_root / "ml" / "artifacts" / "nested_cv_indices.json",
+    )
+
+    params_a, rounds_a = tpm.derive_production_xgboost_params("A")
+    params_b, rounds_b = tpm.derive_production_xgboost_params("B")
+    assert params_a["max_depth"] == 4 and rounds_a == 74
+    assert params_b["max_depth"] == 6 and rounds_b == 100
+
+    res_a = tpm.train_and_package_production_model(configuration="A", model_family="M2")
+    res_b = tpm.train_and_package_production_model(configuration="B", model_family="M2")
+    assert Path(res_a["artifact_path"]).is_file()
+    assert Path(res_b["artifact_path"]).is_file()
+    assert (fake_root / "ml" / "artifacts" / "split_indices.json").is_file()
+    assert res_a["optimal_threshold"] == 0.01
+    assert res_b["optimal_threshold"] == 0.01
+    assert res_a["historical_benchmark"]["average_precision"] == pytest.approx(0.76165, abs=1e-4)
+    assert res_b["historical_benchmark"]["average_precision"] == pytest.approx(0.73822, abs=1e-4)
+
+
+def test_load_nested_cv_splits_auto_generates_when_default_missing(tmp_path, monkeypatch):
+    """Verify load_nested_cv_splits generates missing default manifests deterministically."""
+    import ml.src.data.nested_splitting as ns
+
+    temp_artifacts = tmp_path / "artifacts"
+    monkeypatch.setattr(ns, "HISTORICAL_SPLIT_ARTIFACT_PATH", temp_artifacts / "split_indices.json")
+    monkeypatch.setattr(ns, "DEFAULT_NESTED_CV_ARTIFACT_PATH", temp_artifacts / "nested_cv_indices.json")
+
+    manifest = ns.load_nested_cv_splits(verify_integrity=True)
+    assert (temp_artifacts / "split_indices.json").is_file()
+    assert (temp_artifacts / "nested_cv_indices.json").is_file()
+    assert manifest["metadata"]["locked_test_index_hash"] == ns.HISTORICAL_LOCKED_TEST_HASH
+    assert len(manifest["repetitions"]) == 5
+

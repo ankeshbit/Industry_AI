@@ -37,6 +37,7 @@ from ml.src.features.schemas import (
     PRIMARY_TARGET,
 )
 from ml.src.data.loader import load_ai4i_dataset
+from ml.src.data.splitting import generate_stratified_split
 
 # Cryptographic hashes of historical Stage 2B partitions
 HISTORICAL_TRAIN_INDEX_HASH = "67471419f2a9a808e27a300667946f2927d7d3b160ea1e4675cabd17cdfc66e8"
@@ -94,10 +95,18 @@ def generate_repeated_nested_cv_manifest(
 
     y_all = df[PRIMARY_TARGET].values.astype(int)
 
-    # 2. Load historical split indices and verify integrity
-    hist_path = historical_split_path or HISTORICAL_SPLIT_ARTIFACT_PATH
+    # 2. Load historical split indices and verify integrity (generate deterministically if absent on clean checkout)
+    hist_path = Path(historical_split_path) if historical_split_path is not None else HISTORICAL_SPLIT_ARTIFACT_PATH
     if not hist_path.is_file():
-        raise FileNotFoundError(f"Historical split artifact not found at {hist_path}")
+        if historical_split_path is not None:
+            raise FileNotFoundError(f"Historical split artifact not found at {hist_path}")
+        generate_stratified_split(
+            df=df,
+            target_col=PRIMARY_TARGET,
+            test_size=0.20,
+            random_state=42,
+            save_path=hist_path,
+        )
 
     with open(hist_path, "r", encoding="utf-8") as f:
         hist_data = json.load(f)
@@ -369,12 +378,14 @@ def load_nested_cv_splits(
     Returns:
         Validated nested CV manifest dictionary.
     """
-    path = artifact_path or DEFAULT_NESTED_CV_ARTIFACT_PATH
+    path = Path(artifact_path) if artifact_path is not None else DEFAULT_NESTED_CV_ARTIFACT_PATH
     if not path.is_file():
-        raise FileNotFoundError(
-            f"Nested CV manifest not found at {path}. "
-            "Please generate it by running generate_repeated_nested_cv_manifest()."
-        )
+        if artifact_path is not None and path != DEFAULT_NESTED_CV_ARTIFACT_PATH:
+            raise FileNotFoundError(
+                f"Nested CV manifest not found at {path}. "
+                "Please generate it by running generate_repeated_nested_cv_manifest()."
+            )
+        generate_repeated_nested_cv_manifest(save_path=path)
 
     with open(path, "r", encoding="utf-8") as f:
         manifest = json.load(f)

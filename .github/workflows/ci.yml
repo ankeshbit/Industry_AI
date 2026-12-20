@@ -147,6 +147,9 @@ jobs:
       - name: Provision authoritative ML model artifacts
         run: python -m ml.src.models.provision_artifacts
 
+      - name: Generate Stage 3 nested CV split manifest
+        run: python -m ml.src.data.nested_splitting
+
       - name: Run ML model inference & calibration tests
         env:
           SECRET_KEY: ci-environment-test-secret-key-32-chars-minimum!

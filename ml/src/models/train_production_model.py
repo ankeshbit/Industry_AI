@@ -41,14 +41,15 @@ if str(root_dir) not in sys.path:
     sys.path.insert(0, str(root_dir))
 
 from ml.src.data.loader import load_ai4i_dataset, AI4I_SHA256_CHECKSUM
-from ml.src.features.schemas import prepare_features_and_target
+from ml.src.data.splitting import generate_stratified_split
+from ml.src.features.schemas import PRIMARY_TARGET, prepare_features_and_target
 from ml.src.preprocessing.pipeline import build_preprocessor
 from ml.src.models.xgboost_model import build_m2_pipeline
 from ml.src.models.random_forest import build_m1_pipeline
 from ml.src.models.calibration import ModelAgnosticCalibrator
 from ml.src.evaluation.threshold_optimizer import ThresholdOptimizer
 from ml.src.evaluation.metrics import compute_stage3_metrics
-from ml.src.data.nested_splitting import DEFAULT_NESTED_CV_ARTIFACT_PATH
+from ml.src.data.nested_splitting import DEFAULT_NESTED_CV_ARTIFACT_PATH, HISTORICAL_LOCKED_TEST_HASH
 
 
 MODELS_DIR = root_dir / "ml" / "artifacts" / "models"
@@ -75,10 +76,31 @@ def derive_production_xgboost_params(
     """
     config_upper = "A" if configuration.upper() in ("A", "WITH_TYPE") else "B"
     config_key = f"M2_XGBoost_Config_{config_upper}_{'WITH_TYPE' if config_upper == 'A' else 'NO_TYPE'}"
-    if report_path is None:
-        report_path = root_dir / "ml" / "artifacts" / "stage3_phase2c_xgboost_report.json"
-    
-    with open(report_path, "r", encoding="utf-8") as f:
+    default_report_path = root_dir / "ml" / "artifacts" / "stage3_phase2c_xgboost_report.json"
+
+    if report_path is None and not default_report_path.is_file():
+        # Clean CI / Docker checkout fallback: use committed §12.2 parameters from production metadata JSON
+        meta_path = (
+            root_dir
+            / "ml"
+            / "artifacts"
+            / "models"
+            / f"production_m2_config_{config_upper.lower()}_metadata.json"
+        )
+        if not meta_path.is_file():
+            raise FileNotFoundError(
+                f"Neither '{default_report_path}' nor committed production metadata '{meta_path}' was found."
+            )
+        with open(meta_path, "r", encoding="utf-8") as f:
+            meta = json.load(f)
+        if "winning_hyperparameters" not in meta or "boosting_rounds" not in meta:
+            raise ValueError(
+                f"Committed metadata '{meta_path}' is missing 'winning_hyperparameters' or 'boosting_rounds'."
+            )
+        return dict(meta["winning_hyperparameters"]), int(meta["boosting_rounds"])
+
+    resolved_report_path = Path(report_path) if report_path is not None else default_report_path
+    with open(resolved_report_path, "r", encoding="utf-8") as f:
         rep = json.load(f)
         
     folds = rep["experiments"][config_key]["fold_evaluations"]
@@ -166,17 +188,32 @@ def train_and_package_production_model(
     print(f"Training Production Model: {family_upper} ({config_label})")
     print(f"{'=' * 80}")
 
-    # 1. Load verified AI4I raw data and locked nested CV manifest
+    # 1. Load verified AI4I raw data and locked test index hash
     df_raw = load_ai4i_dataset()
-    with open(DEFAULT_NESTED_CV_ARTIFACT_PATH, "r", encoding="utf-8") as f:
-        manifest = json.load(f)
+    if DEFAULT_NESTED_CV_ARTIFACT_PATH.is_file():
+        with open(DEFAULT_NESTED_CV_ARTIFACT_PATH, "r", encoding="utf-8") as f:
+            manifest = json.load(f)
+        expected_locked_test_hash = manifest["metadata"]["locked_test_index_hash"]
+    else:
+        expected_locked_test_hash = HISTORICAL_LOCKED_TEST_HASH
 
-    # 2. Extract development and locked test partitions from split_indices.json
+    # 2. Extract development and locked test partitions (generate deterministically if split_indices.json is absent)
     split_indices_path = root_dir / "ml" / "artifacts" / "split_indices.json"
-    with open(split_indices_path, "r", encoding="utf-8") as f:
-        split_dict = json.load(f)
-    dev_indices = split_dict["train_indices"]
-    locked_test_indices = split_dict["test_indices"]
+    if split_indices_path.is_file():
+        with open(split_indices_path, "r", encoding="utf-8") as f:
+            split_dict = json.load(f)
+        dev_indices = split_dict["train_indices"]
+        locked_test_indices = split_dict["test_indices"]
+    else:
+        train_idx, test_idx, _ = generate_stratified_split(
+            df=df_raw,
+            target_col=PRIMARY_TARGET,
+            test_size=0.20,
+            random_state=random_state,
+            save_path=split_indices_path,
+        )
+        dev_indices = train_idx.tolist()
+        locked_test_indices = test_idx.tolist()
 
     X, y = prepare_features_and_target(df_raw, configuration=config_upper)
     y_arr = np.asarray(y, dtype=int).ravel()
@@ -188,7 +225,7 @@ def train_and_package_production_model(
 
     # Verify locked test checksum
     test_hash = hashlib.sha256(np.array(locked_test_indices, dtype=np.int32).tobytes()).hexdigest()
-    assert test_hash == manifest["metadata"]["locked_test_index_hash"], "Locked test hash mismatch!"
+    assert test_hash == expected_locked_test_hash, "Locked test hash mismatch!"
 
     # 3. Disjoint 3-way split of Development data
     sub_idx, cal_idx, thresh_idx = partition_development_data(y_dev, random_state=random_state)
