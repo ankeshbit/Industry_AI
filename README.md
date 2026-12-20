@@ -1,193 +1,263 @@
 # INDUSTRIA AI — Industrial Predictive-Maintenance SaaS Platform
 
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
-[![Status](https://img.shields.io/badge/Status-Milestone%201%20Complete-success.svg)]()
-[![Architecture](https://img.shields.io/badge/Architecture-Modular%20Monolith-orange.svg)]()
-[![License](https://img.shields.io/badge/PRD%20Version-v1.2%20Authoritative-purple.svg)]()
+[![Frontend-React 18 + Vite](https://img.shields.io/badge/Frontend-React%2018%20%2B%20Vite-61dafb.svg)](https://vitejs.dev/)
+[![Architecture-Modular Monolith](https://img.shields.io/badge/Architecture-Modular%20Monolith-orange.svg)]()
 
 ---
 
-## 1. Overview & Authoritative Specification
+## 1. Overview & Project Architecture
 
-**INDUSTRIA AI** is an industrial predictive-maintenance software platform designed to safeguard mission-critical machinery, reduce unplanned downtime, and optimize maintenance intervention schedules.
+**INDUSTRIA AI** is a dataset-driven industrial predictive-maintenance application designed to evaluate machine tool operating telemetry, estimate equipment failure probabilities, surface primary contributing factors, and generate maintenance reports.
 
-The platform is specified authoritatively by **INDUSTRIA AI PRD v1.2** (`PRD.md`), which mandates:
-- **Modular Monolith SaaS Architecture:** Pure software design with zero IoT hardware, zero MQTT/streaming overhead, and zero microservices complexity.
-- **Reference-Only Reliability Tier:** The initial reference dataset (AI4I 2020 Predictive Maintenance Dataset) and trained baseline models (`ai4i_failure_clf_notype` and `ai4i_failure_clf_typed`) operate strictly under the `REFERENCE_ONLY` reliability tier. Advisory notices and limitation acknowledgements are enforced across all APIs and UIs.
-- **Defense-in-Depth Multi-Tenancy:** Single shared database schema with tenant isolation enforced via `organisation_id` on every tenant table. Single-organisation mode is enabled by default (`MULTI_ORG_ENABLED=false`).
+### System Architecture (Localhost Runtime)
 
----
-
-## 2. Milestone 1 Status: COMPLETE
-
-Milestone 1 — Core AI4I Predictive Maintenance (§18.3, lines 2612–2622) is fully implemented, verified, and audited:
-
-| Requirement Area | PRD v1.2 Clauses | Status | Verification |
-| :--- | :--- | :--- | :--- |
-| **Multi-Tenancy & Auth** | AC-ORG-1..3, AC-SEC-1..4 | Verified | 10 tests passing; Argon2id, JWT refresh rotation, 5-failure lockout, single-org mode enforcement |
-| **Machine Registry** | AC-MM-1..3 | Verified | 6 tests passing; 5 standard categories seeded, unique asset tags per tenant, default plant mapping |
-| **Dataset Ingestion** | AC-DS-1..7, 9, 10 | Verified | 6 tests passing; 50 MB stream limit, magic bytes validation, SHA-256 deduplication, Quality Score $Q$, forbidden feature blocking |
-| **Compatibility Engine** | AC-CE-1..7, AC-AP-1..5 | Verified | 6 tests passing; 3-stage validation, reference range OOD applicability check ($\le 1\%$ clean, $>30\%$ blocked), asserted equivalence |
-| **Inference & Risk Engine** | AC-FP-1..6, 8 | Verified | XGBoost pipelines for `NO_TYPE` and `WITH_TYPE`, threshold $\tau=0.45$, unit normalization (degC $\rightarrow$ K), top highest-risk operating states |
-| **Job Queue & Worker** | AC-JOB-1..5 | Verified | 2 tests passing; transactional idempotency, polling worker process, status tracking |
-| **Container & Deployment** | AC-PLAT-1 | Verified | `Dockerfile.backend`, `Dockerfile.frontend`, `docker-compose.yml` (API, worker, PostgreSQL, React SPA) |
-| **Frontend SPA** | PRD §14, §18.3 | Verified | React + Vite + Tailwind CSS dashboard with mandatory Trust Panel, wizard, and warning acknowledgement |
-| **Authoritative Exit Test** | PRD v1.2 §18.3 (11 steps) | Verified | 100% pass on exact 11-step end-to-end integration test (`backend/tests/test_milestone1_exit.py`) |
-
----
-
-## 3. Architecture & Directory Structure
-
+```text
+Browser (http://localhost:3000)
+   │
+   ▼  Vite Dev Server (proxies /api/* and /health/* -> http://127.0.0.1:8000)
+FastAPI REST API (http://127.0.0.1:8000)
+   ├── Authentication & Tenant RBAC (Argon2id + JWT rotation, optional Supabase JWT verification)
+   ├── Dataset Ingestion & Quality Validation (CSV/TSV, SHA-256 deduplication, local STORAGE_DIR)
+   ├── Compatibility & Applicability Gate (unit conversion, OOD checks, explicit acknowledgements)
+   ├── PostgreSQL Database (SQLAlchemy 2.0 + Alembic migrations + persistent job queue)
+   └── Independent Async Worker (python -m backend.app.worker)
+          └── Local ML Inference (Config A WITH_TYPE & Config B NO_TYPE XGBoost + Platt + TreeSHAP)
 ```
+
+- **Reference-Only Reliability Tier:** Production models (`ai4i_failure_clf_typed` / `WITH_TYPE` and `ai4i_failure_clf_notype` / `NO_TYPE`) are trained on the synthetic AI4I 2020 reference dataset, calibrated via Platt scaling to an operational decision threshold of `0.01` (`1.0%` at an illustrative 50:1 cost ratio), and operate under the `REFERENCE_ONLY` tier with mandatory limitation acknowledgements and standing advisory notices.
+- **Multi-Tenant Isolation:** Every tenant-owned record enforces `organisation_id` scoping and role-based access control (`ORG_ADMIN`, `ENGINEER`, `ANALYST`, `VIEWER`). Single-organisation mode is enabled by default (`MULTI_ORG_ENABLED=false`).
+
+### Repository Structure
+
+```text
 Industry_AI/
-├── PRD.md                    # Master Authoritative PRD v1.2 (3,484 lines)
-├── docker-compose.yml        # Full-stack composition (Postgres, API, Worker, Web)
-├── Dockerfile.backend        # Multi-stage Python 3.10 backend container
-├── Dockerfile.frontend       # Multi-stage Node/Nginx frontend container
-│
-├── backend/                  # RESTful API & Queue Worker (FastAPI + SQLAlchemy 2.0)
+├── start_local.ps1           # Hardened Windows 11 preflight, startup, and Ctrl+C shutdown launcher
+├── start_local.bat           # Double-clickable Windows wrapper for start_local.ps1
+├── .env.example              # Environment configuration template
+├── alembic.ini               # Alembic configuration
+├── alembic/                  # Authoritative PostgreSQL schema migrations
+├── backend/
 │   ├── app/
-│   │   ├── api/              # API Route Handlers (auth, machines, datasets, compatibility, analyses, jobs)
-│   │   ├── models/           # SQLAlchemy 2.0 models with organisation_id
-│   │   ├── schemas/          # Pydantic v2 schemas and validation models
-│   │   ├── services/         # Domain services (auth, machine, dataset, compatibility, inference, queue, worker)
-│   │   ├── config.py         # App configuration & environment variables
-│   │   ├── database.py       # DB engine, session factory, context vars
-│   │   ├── seed.py           # Database initial seeds (categories, profiles, models)
-│   │   └── main.py           # FastAPI application entry point
-│   ├── requirements.txt      # Backend production dependencies
-│   └── tests/                # Automated pytest suites for backend
-│
-├── frontend/                 # Web Dashboard SPA (React 18 + TypeScript + Vite + Tailwind CSS)
+│   │   ├── api/              # FastAPI routers (auth, machines, datasets, compatibility, analyses, jobs, models)
+│   │   ├── models/           # SQLAlchemy 2.0 models (auth, machine, dataset, compatibility, model, analysis, job)
+│   │   ├── services/         # Domain logic (auth, dataset, compatibility, model_loader, inference, queue)
+│   │   ├── config.py         # Settings validation, PostgreSQL URL resolution, STORAGE_DIR, CORS
+│   │   ├── database.py       # Pooled SQLAlchemy engine & fail-loud connectivity checks
+│   │   ├── migrations.py     # Locked Alembic startup verification & migration runner
+│   │   ├── seed.py           # Idempotent seeding (categories, profiles, model registry metadata)
+│   │   ├── worker.py         # Asynchronous background job worker process
+│   │   └── main.py           # FastAPI application entrypoint, middleware, health probes
+│   ├── requirements.txt      # Backend + ML runtime dependencies
+│   └── tests/                # Pytest backend, worker, DB, auth, ML-loader, and launcher suites
+├── frontend/
 │   ├── src/
-│   │   ├── components/       # TrustPanel, MachineRegistry, DatasetUploadWizard, CompatibilityModal, AnalysisView
-│   │   ├── api.ts            # Typed REST API client
-│   │   ├── App.tsx           # Application shell & navigation
-│   │   └── main.tsx          # Client entry point
+│   │   ├── components/       # UI views & modals (Auth, Overview, Datasets, Upload Wizard, Analysis, Reports, Settings)
+│   │   ├── utils/supabase/   # Canonical @supabase/ssr client
+│   │   ├── __tests__/        # Vitest + React Testing Library integration tests
+│   │   ├── api.ts            # Typed REST client with token refresh, timeouts, and error extraction
+│   │   └── App.tsx           # Application shell & auth state synchronization
 │   ├── package.json
-│   └── vite.config.ts
-│
-├── ml/                       # Machine Learning Core
-│   ├── artifacts/models/     # Serialized reference models (EXP-008 NO_TYPE, EXP-004 WITH_TYPE)
-│   ├── src/                  # ML pipeline, features, evaluation, training
-│   └── tests/                # Baseline and feature engineering test suites
-│
-├── docs/                     # Documentation & Model Cards
-│   ├── PRD.md                # Mirrored PRD v1.2
-│   ├── model_cards/          # ai4i_failure_clf_notype.md & ai4i_failure_clf_typed.md
-│   └── DATASET_NOTES.md      # AI4I 2020 telemetry dataset documentation
-│
-└── samples/                  # Authoritative Test CSV Files
-    ├── ai4i_sample_clean_celsius_no_type.csv
-    ├── ai4i_sample_missing_torque.csv
-    └── ai4i_sample_typed_operating_data.csv
+│   └── vite.config.ts        # Vite server (port 3000) & backend proxy rules
+├── ml/
+│   ├── artifacts/models/     # Provisioned Config A & Config B .joblib bundles and _metadata.json files
+│   ├── datasets/raw/         # Downloaded & SHA-256 verified AI4I 2020 raw CSV (gitignored)
+│   ├── src/                  # Dataset provisioning, features, evaluation, model training/provisioning
+│   └── tests/                # ML pipeline, nested CV, provisioning, and artifact integrity suites
+├── docs/                     # Model cards, dataset notes, PRD, audit & operations documentation
+├── samples/                  # Sample operating CSV datasets for testing uploads
+├── docker-compose.yml        # Optional container composition (Postgres, migrator, API, worker, frontend)
+├── Dockerfile.backend        # Python 3.10 backend/worker image
+└── Dockerfile.frontend       # Node build + Nginx SPA reverse proxy image
 ```
 
 ---
 
-## 4. Running the Platform
+## 2. Required Software (Windows 11 Localhost)
 
-### Option A: Local Development Setup (Windows 11)
+1. **Python 3.10** (used for `.venv` to match `scikit-learn==1.5.2` serialization compatibility).
+2. **Node.js 20+ & npm** (for Vite, TypeScript compilation, Vitest, and the React SPA).
+3. **PostgreSQL 14+** running locally on Windows 11 (or reachable over TCP/SSL).
+4. *(Optional)* **Docker Desktop** only if you want to run Option B (`docker compose up --build`). The default Windows 11 localhost workflow does **not** require Docker Desktop.
 
-#### Quick Start (Recommended — Single Command)
-Double-click `start_local.bat` or run the PowerShell launcher from the repository root:
+---
+
+## 3. Environment Setup (Windows 11)
+
+### 3.1 Python Virtual Environment Setup
+Create and populate the repository `.venv` from the project root:
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install -r backend/requirements.txt
+```
+
+If you also intend to run the full standalone ML research/test dependencies specified at the root:
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+### 3.2 PostgreSQL Setup
+Ensure PostgreSQL is running locally on `127.0.0.1:5432` and create the target database:
+
+```sql
+CREATE DATABASE industria_ai;
+```
+
+> **Important:** Silent SQLite and in-memory database fallbacks are disabled for server startup. FastAPI, Alembic, the background worker, and `start_local.ps1` all require a reachable PostgreSQL `DATABASE_URL`.
+
+### 3.3 Environment Variable Configuration (`.env`)
+Copy `.env.example` to `.env` at the repository root and configure your values:
+
+```powershell
+Copy-Item .env.example .env
+```
+
+Key environment variables loaded by [backend/app/config.py](file:///c:/Users/ankes/OneDrive/Desktop/Industry_AI/backend/app/config.py):
+
+| Variable | Local Default / Example | Purpose |
+| :--- | :--- | :--- |
+| `APP_ENV` | `development` | Runtime mode (`development`, `testing`, `production`) |
+| `DATABASE_URL` | `postgresql+psycopg2://postgres:postgres@127.0.0.1:5432/industria_ai` | Primary PostgreSQL connection string (**required**) |
+| `SECRET_KEY` | Strong 32+ char string | JWT signing secret (must be strong in `production`) |
+| `JOB_EXECUTION_MODE` | `async` (set by `start_local.ps1`) | `async` enqueues jobs for `backend.app.worker`; `inline` runs inside API |
+| `RUN_MIGRATIONS_ON_STARTUP` | `true` (dev) / `false` (worker) | Set `false` on worker to avoid concurrent migration races |
+| `STORAGE_DIR` | `storage` | Local directory for uploaded CSVs and full prediction outputs |
+| `CORS_ORIGINS` | `http://localhost:3000,http://127.0.0.1:3000` | Explicit browser origin allowlist |
+| `MULTI_ORG_ENABLED` | `false` | Restricts registration to a single organisation when `false` |
+| `VITE_API_BASE_URL` | `/api/v1` | Frontend API base path (Vite dev proxy handles `/api/v1` -> `127.0.0.1:8000`) |
+| `SUPABASE_URL` / `SUPABASE_ANON_KEY` / `SUPABASE_JWT_SECRET` | *(blank for local DB auth)* | Optional external Supabase Auth integration |
+| `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASSWORD` | *(blank in local dev)* | Optional SMTP configuration for password reset emails |
+
+---
+
+## 4. Dataset, ML Artifact & Database Provisioning
+
+All three steps below run automatically when using `.\start_local.ps1`, or can be executed manually inside `.venv`:
+
+1. **Provision and SHA-256 verify the raw AI4I 2020 dataset** (`ml/datasets/raw/ai4i2020.csv`; skipped automatically if already present and valid):
+   ```powershell
+   .\.venv\Scripts\python.exe -m ml.src.data.provision_dataset
+   ```
+2. **Verify and provision Config A (`WITH_TYPE`) & Config B (`NO_TYPE`) production artifacts** (`ml/artifacts/models/production_m2_config_{a,b}.joblib` and `_metadata.json`; skipped if checksums and structure are already valid):
+   ```powershell
+   .\.venv\Scripts\python.exe -m ml.src.models.provision_artifacts
+   ```
+3. **Apply Alembic database migrations and seed reference data:**
+   ```powershell
+   .\.venv\Scripts\alembic.exe upgrade head
+   .\.venv\Scripts\alembic.exe check
+   .\.venv\Scripts\python.exe -m backend.app.seed
+   ```
+
+---
+
+## 5. Starting & Stopping the Application (Windows 11)
+
+### Option A: Single-Command Launcher (Recommended)
+
+Double-click `start_local.bat` or run from a PowerShell terminal at the repository root:
+
 ```powershell
 .\start_local.ps1
 ```
-This script verifies ML artifacts, runs pending Alembic migrations and database seeds, launches the FastAPI backend (`http://127.0.0.1:8000`), starts the background worker, and opens the Vite frontend dev server (`http://localhost:3000`).
 
-#### Manual Startup
-#### 1. Backend & ML Environment
-Activate the virtual environment and install dependencies:
+To validate prerequisites (`.venv`, Node/npm, `.env`, free ports `8000`/`3000`, PostgreSQL connectivity, ML artifacts, Alembic migrations, and seeding) without launching servers:
+
 ```powershell
-# Windows
-.venv\Scripts\Activate.ps1
-pip install -r backend/requirements.txt
+.\start_local.ps1 -PreflightOnly
 ```
 
-Provision and verify the authoritative AI4I 2020 reference dataset (skipped automatically if a valid local copy is already present; works on Windows 11 and Linux):
-```powershell
-python -m ml.src.data.provision_dataset
-```
+When started, the platform serves:
+- **Frontend SPA:** `http://localhost:3000`
+- **Backend API & Docs:** `http://127.0.0.1:8000/docs`
+- **Liveness / Readiness Probes:** `http://127.0.0.1:8000/health/live` and `http://127.0.0.1:8000/health/ready`
 
-Run database migrations and seed reference data:
-```powershell
-alembic upgrade head
-python -m backend.app.seed
-```
+#### Clean Shutdown (Stopping the Application)
+Press **`Ctrl+C`** in the terminal running `.\start_local.ps1`.  
+The launcher cleanly shuts down **only** the FastAPI, background worker, and Vite process trees it started, releasing ports `8000` and `3000` while leaving PostgreSQL and any unrelated processes untouched. Partial startup failures also clean up already-started child processes automatically.
 
-Run the backend API server:
-```powershell
-uvicorn backend.app.main:app --reload --port 8000
-```
-*API documentation is available at `http://localhost:8000/docs`.*
+### Option B: Manual Three-Terminal Startup & Shutdown
 
-In a separate terminal, run the asynchronous job worker:
-```powershell
-python -m backend.app.worker
-```
+1. **Terminal 1 — FastAPI Backend:**
+   ```powershell
+   .\.venv\Scripts\Activate.ps1
+   $env:JOB_EXECUTION_MODE = "async"
+   uvicorn backend.app.main:app --reload --port 8000
+   ```
+2. **Terminal 2 — Asynchronous Background Worker:**
+   ```powershell
+   .\.venv\Scripts\Activate.ps1
+   $env:JOB_EXECUTION_MODE = "async"
+   $env:RUN_MIGRATIONS_ON_STARTUP = "false"
+   python -m backend.app.worker
+   ```
+3. **Terminal 3 — React + Vite Frontend:**
+   ```powershell
+   cd frontend
+   npm ci
+   npm run dev
+   ```
 
-#### 2. Frontend Development Server
-```powershell
-cd frontend
-npm install
-npm run dev
-```
-*The React SPA will be accessible at `http://localhost:3000` (port set in `vite.config.ts`; `/api` is proxied to the backend on port 8000).*
+Press **`Ctrl+C`** in each terminal to stop the manual processes cleanly.
 
----
+### Option C: Docker Compose (Optional Local Container Stack)
 
-### Option B: Docker Compose (Full Stack)
+If Docker Desktop is running, you can also run the containerized stack (PostgreSQL, migrator, FastAPI API, worker, and Nginx frontend):
 
-The Docker Compose configuration orchestrates PostgreSQL, an idempotent schema migration runner (`alembic upgrade head && python -m backend.app.seed`), the FastAPI REST API, the background job worker, and the Nginx frontend reverse proxy.
-
-Production model artifacts (`production_m2_config_a.joblib` and `production_m2_config_b.joblib`) are automatically verified and provisioned inside the container build.
-
-To build and run the full stack:
 ```bash
 docker compose up --build
 ```
-- Web Application & Ingress: `http://localhost:3000`
-- API & Interactive Docs: `http://localhost:8000/docs`
-- Health Liveness & Readiness Probes: `http://localhost:8000/health/ready`
-- Database: PostgreSQL on port 5432
 
-For production hardening, cloud deployments, zero-downtime database migrations, and disaster recovery procedures, refer to the [Production Deployment & Operations Guide](file:///docs/DEPLOYMENT.md).
+For environment hardening and operational details, see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
 ---
 
-## 5. Automated Verification & Testing
+## 6. Running Automated Tests & Builds
 
-Run the automated test suite (ML baselines, smoke tests, and backend suites):
+Always invoke Python tests with `.venv\Scripts\python.exe` so `scikit-learn==1.5.2` and project dependencies match the serialized production models:
 
 ```powershell
-.venv\Scripts\python -m pytest
+# Complete Backend & Integration Test Suite (including DB, Worker, Auth, RBAC, ML Loader, Startup Script)
+.\.venv\Scripts\python.exe -m pytest backend/tests/ -v
+
+# Complete Machine Learning Pipeline, Calibration & Feature Engineering Test Suite
+.\.venv\Scripts\python.exe -m pytest ml/tests/ -v
+
+# Windows 11 Startup Launcher Tests Only
+.\.venv\Scripts\python.exe -m pytest backend/tests/test_start_local_ps1.py -v
 ```
 
-### Milestone 1 Authoritative Exit Test
-To specifically execute the exact 11-step end-to-end integration exit test (§18.3):
+Frontend unit/integration tests (Vitest + React Testing Library), TypeScript type checking, and production bundle verification:
+
 ```powershell
-.venv\Scripts\python -m pytest backend/tests/test_milestone1_exit.py -v
+npm --prefix frontend test
+.\frontend\node_modules\.bin\tsc.cmd -p frontend/tsconfig.json --noEmit
+npm --prefix frontend run build
 ```
-
-This exit test verifies:
-1. First organisation registration succeeds.
-2. Second registration is refused with `403 MULTI_ORG_DISABLED`.
-3. Machine creation and asset tag assignment.
-4. Upload of AI4I CSV with renamed headers, Celsius temperatures, and no Type column.
-5. Column mapping wizard suggestions and unit conversion ($\text{degC} \rightarrow \text{K}$).
-6. Pipeline evaluation offering only `NO_TYPE` (`WITH_TYPE` is marked `INCOMPATIBLE` due to missing `product_type`).
-7. User warning and reference model limitation acknowledgement.
-8. Asynchronous failure prediction analysis execution.
-9. Result persistence with Trust Panel provenance, OOD domain summary, and top highest-risk operating states.
-10. Refusal with remedies on CSV missing torque (`E_MISSING_FEATURE`).
-11. Full compatibility and dual configuration offer on CSV containing Type column with asserted equivalence.
 
 ---
 
-## 6. Trust & Transparency Framework
+## 7. Troubleshooting Common Local Errors
 
-As mandated by PRD v1.2 §14.2, every prediction result displayed in the UI and returned by the API is accompanied by the standing advisory notice:
+| Symptom | Root Cause | Resolution |
+| :--- | :--- | :--- |
+| `Python virtual environment not found at ...\.venv\Scripts\python.exe` | `.venv` has not been created yet | Run `python -m venv .venv` and `.\.venv\Scripts\python.exe -m pip install -r backend/requirements.txt`. |
+| Model load error / `InconsistentVersionWarning` or pickle mismatch | Running global Python instead of `.venv` (`scikit-learn==1.5.2` mismatch) | Always run Python commands via `.\.venv\Scripts\python.exe` or activate `.venv`. |
+| `'.env' was not found` or `DATABASE_URL is not configured` | Missing `.env` file or empty `DATABASE_URL` | Run `Copy-Item .env.example .env` and set `DATABASE_URL` to your PostgreSQL instance. |
+| `SQLite and in-memory databases are not permitted` | `DATABASE_URL` points to `sqlite://` or `:memory:` | Update `DATABASE_URL` in `.env` to `postgresql+psycopg2://...`. |
+| `PostgreSQL is unavailable or rejected the connection` | PostgreSQL service stopped, wrong port, or invalid DB credentials | Start PostgreSQL (`127.0.0.1:5432`), verify the target database exists, and verify `.env` credentials. |
+| `Port 8000 (or 3000) is already in use (PID ...)` | An existing process is bound to port `8000` or `3000` | Stop the existing process occupying the reported port (`Stop-Process -Id <PID>`) or pass `-ApiPort` / `-FrontendPort`. |
+| Analysis jobs stay `QUEUED` indefinitely | `JOB_EXECUTION_MODE=async` is set without a running worker | Start `.\.venv\Scripts\python.exe -m backend.app.worker` (or use `.\start_local.ps1`). |
+| Second organisation sign-up blocked (`MULTI_ORG_ENABLED`) | Default single-organisation mode is active | Sign in with the existing organisation admin, add team members under **Settings → Tenant & Users**, or set `MULTI_ORG_ENABLED=true` in `.env`. |
+| Login screen attempts Supabase auth when testing purely locally | `SUPABASE_URL` / `SUPABASE_ANON_KEY` are populated in `.env` | Clear `SUPABASE_*` and `VITE_SUPABASE_*` variables in `.env` for local PostgreSQL authentication. |
+
+---
+
+## 8. Trust & Transparency Framework
+
+Every prediction result returned by the API and rendered in the UI carries the standing advisory notice:
 
 > **Reference Model Standing Advisory**  
 > "This analysis was produced using a reference model trained on the AI4I 2020 Predictive Maintenance Dataset. It reflects machine tool operating patterns from that reference dataset and has not been validated on your specific equipment or operating conditions. Predictions must be treated as advisory inputs to human maintenance decisions, not as definitive health assessments. The operator assumes full responsibility for maintenance decisions."

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { api, Machine, User, OrgUser, OrganisationDetails } from '../api';
 import { 
   Building2, 
@@ -22,9 +22,14 @@ import {
 interface SettingsViewProps {
   currentUser: User;
   onSelectMachineForUpload?: (machineId: string) => void;
+  onOrganisationUpdated?: (org: { id: string; name: string; slug: string }) => void;
 }
 
-export const SettingsView: React.FC<SettingsViewProps> = ({ currentUser, onSelectMachineForUpload }) => {
+export const SettingsView: React.FC<SettingsViewProps> = ({
+  currentUser,
+  onSelectMachineForUpload,
+  onOrganisationUpdated,
+}) => {
   const [machines, setMachines] = useState<Machine[]>([]);
   const [categories, setCategories] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
@@ -39,6 +44,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ currentUser, onSelec
   const [orgDetails, setOrgDetails] = useState<OrganisationDetails | null>(null);
   const [orgNameEdit, setOrgNameEdit] = useState(currentUser.organisation.name);
   const [orgTimezoneEdit, setOrgTimezoneEdit] = useState('UTC');
+  const orgFormDirtyRef = useRef(false);
   const [orgNotice, setOrgNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [teamNotice, setTeamNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [showInviteModal, setShowInviteModal] = useState(false);
@@ -76,8 +82,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ currentUser, onSelec
           ]);
           setOrgUsers(usersList);
           setOrgDetails(orgInfo);
-          setOrgNameEdit(orgInfo.name);
-          setOrgTimezoneEdit(orgInfo.timezone || 'UTC');
+          if (!orgFormDirtyRef.current) {
+            setOrgNameEdit(orgInfo.name);
+            setOrgTimezoneEdit(orgInfo.timezone || 'UTC');
+          }
         } catch (adminErr: any) {
           if (adminErr?.status !== 403) {
             setTeamNotice({ type: 'error', text: adminErr?.message || 'Unable to load organisation administration data.' });
@@ -141,6 +149,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ currentUser, onSelec
         timezone: orgTimezoneEdit.trim() || 'UTC',
       });
       setOrgDetails(res.organisation);
+      orgFormDirtyRef.current = false;
+      onOrganisationUpdated?.({
+        id: res.organisation.id,
+        name: res.organisation.name,
+        slug: res.organisation.slug,
+      });
       setOrgNotice({ type: 'success', text: 'Organisation settings saved.' });
     } catch (err: any) {
       setOrgNotice({ type: 'error', text: err?.message || 'Failed to update organisation settings.' });
@@ -405,7 +419,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ currentUser, onSelec
                       type="text"
                       required
                       value={orgNameEdit}
-                      onChange={(e) => setOrgNameEdit(e.target.value)}
+                      onChange={(e) => {
+                        orgFormDirtyRef.current = true;
+                        setOrgNameEdit(e.target.value);
+                      }}
                       className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 font-semibold focus:outline-none focus:border-sky-500 focus:bg-white"
                     />
                   </div>
@@ -414,7 +431,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ currentUser, onSelec
                     <input
                       type="text"
                       value={orgTimezoneEdit}
-                      onChange={(e) => setOrgTimezoneEdit(e.target.value)}
+                      onChange={(e) => {
+                        orgFormDirtyRef.current = true;
+                        setOrgTimezoneEdit(e.target.value);
+                      }}
                       className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 font-mono focus:outline-none focus:border-sky-500 focus:bg-white"
                     />
                   </div>

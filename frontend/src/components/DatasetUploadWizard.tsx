@@ -145,18 +145,22 @@ export const DatasetUploadWizard: React.FC<DatasetUploadWizardProps> = ({ machin
     setLoading(true);
     setUploadProgressText('Creating dataset record...');
 
+    let createdDatasetId: string | null = null;
     try {
       // 1. Create dataset
       let dsId = datasetId;
       if (!dsId) {
         const ds = await api.datasets.createForMachine(machineId, { name: datasetName });
         dsId = ds.id;
-        setDatasetId(ds.id);
+        createdDatasetId = ds.id;
       }
 
       setUploadProgressText('Uploading file & calculating Data Quality Score (Q)...');
-      // 2. Upload file
+      // 2. Upload file; only retain datasetId if upload succeeds cleanly
       const up = await api.datasets.upload(dsId, file);
+      if (createdDatasetId) {
+        setDatasetId(createdDatasetId);
+      }
       setVersionId(up.dataset_version_id);
       setQualityScore(up.quality_score);
 
@@ -178,6 +182,9 @@ export const DatasetUploadWizard: React.FC<DatasetUploadWizardProps> = ({ machin
 
       setStep(2);
     } catch (err: any) {
+      if (createdDatasetId) {
+        await api.datasets.delete(createdDatasetId).catch(() => undefined);
+      }
       setError({
         message: err.message || 'File upload or validation failed.',
         details: 'The uploaded file could not be parsed as a valid tabular CSV, or contains incompatible delimiters.',

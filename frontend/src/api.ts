@@ -506,12 +506,14 @@ export const api = {
     },
     getMe: () => request<User>('/users/me'),
     logout: async () => {
-      const provider = await getEffectiveAuthProvider();
+      const refreshToken = localStorage.getItem('refresh_token');
+      localStorage.removeItem('access_token');
+      localStorage.removeItem('refresh_token');
+      const provider = await getEffectiveAuthProvider().catch(() => 'local' as const);
       const sb = getSupabaseClient();
       if (provider === 'supabase' && sb) {
         await sb.auth.signOut().catch(() => undefined);
       }
-      const refreshToken = localStorage.getItem('refresh_token');
       if (refreshToken && provider === 'local') {
         await fetchWithTimeout(
           `${BASE_URL}/auth/logout`,
@@ -519,12 +521,11 @@ export const api = {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ refresh_token: refreshToken }),
+            keepalive: true,
           },
           5000
         ).catch(() => undefined);
       }
-      localStorage.removeItem('access_token');
-      localStorage.removeItem('refresh_token');
     },
     forgotPassword: async (email: string) => {
       const provider = await getEffectiveAuthProvider();
@@ -610,6 +611,8 @@ export const api = {
       request<DatasetItem[]>(`/machines/${machineId}/datasets`),
     createForMachine: (machineId: string, data: { name: string; dataset_type?: string }) =>
       request<{ id: string; name: string }>(`/machines/${machineId}/datasets`, { method: 'POST', body: JSON.stringify(data) }),
+    delete: (datasetId: string) =>
+      request<{ status: string; id: string }>(`/datasets/${datasetId}`, { method: 'DELETE' }),
     upload: async (datasetId: string, file: File) => {
       const formData = new FormData();
       formData.append('file', file);

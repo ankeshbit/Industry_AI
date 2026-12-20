@@ -276,19 +276,22 @@ export function App() {
     };
   }, []);
 
-  const handleLogout = () => {
+  const handleLogout = async () => {
     authGenerationRef.current += 1;
     lastSyncedTokenRef.current = null;
     hasSyncedUserRef.current = false;
-    api.auth.logout();
-    setCurrentUser(null);
-    setAuthInitialView('auth');
-    setCurrentSection('overview');
-    setActiveCheck(null);
-    setActiveMachineForUpload(null);
-    setTargetAnalysisId(null);
-    setSelectedDatasetIdForAnalysis(null);
-    setSelectedExplainabilityRow(null);
+    try {
+      await api.auth.logout();
+    } finally {
+      setCurrentUser(null);
+      setAuthInitialView('auth');
+      setCurrentSection('overview');
+      setActiveCheck(null);
+      setActiveMachineForUpload(null);
+      setTargetAnalysisId(null);
+      setSelectedDatasetIdForAnalysis(null);
+      setSelectedExplainabilityRow(null);
+    }
   };
 
   // Open Quick Upload
@@ -445,6 +448,9 @@ export function App() {
             <SettingsView
               currentUser={currentUser}
               onSelectMachineForUpload={(mId) => handleOpenQuickUpload(mId)}
+              onOrganisationUpdated={(updatedOrg) =>
+                setCurrentUser((prev) => (prev ? { ...prev, organisation: updatedOrg } : prev))
+              }
             />
           )}
         </main>
