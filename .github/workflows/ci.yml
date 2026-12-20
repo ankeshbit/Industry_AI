@@ -155,8 +155,20 @@ jobs:
           SECRET_KEY: ci-environment-test-secret-key-32-chars-minimum!
           APP_ENV: testing
         run: |
-          pytest backend/tests/test_model_inference_production.py -v
-          if [ -d "ml/tests" ]; then pytest ml/tests/ -v; fi
+          run_pytest_with_annotations() {
+            set +e
+            pytest "$@" --tb=short 2>&1 | tee /tmp/pytest_out.log
+            rc=${PIPESTATUS[0]}
+            set -e
+            if [ "$rc" -ne 0 ]; then
+              grep -E "^(FAILED|ERROR|E   )" /tmp/pytest_out.log | head -n 30 | while IFS= read -r line; do
+                echo "::error::$line"
+              done
+              exit "$rc"
+            fi
+          }
+          run_pytest_with_annotations backend/tests/test_model_inference_production.py -v
+          if [ -d "ml/tests" ]; then run_pytest_with_annotations ml/tests/ -v; fi
 
   docker-build-and-smoke:
     name: Docker Build & Health Check Smoke Test
