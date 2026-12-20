@@ -13,7 +13,7 @@ concurrency:
 
 jobs:
   frontend:
-    name: Frontend Typecheck & Build
+    name: Frontend Test, Typecheck & Build
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -29,6 +29,10 @@ jobs:
       - name: Install dependencies
         working-directory: frontend
         run: npm ci
+
+      - name: Run frontend test suite
+        working-directory: frontend
+        run: npm test
 
       - name: TypeScript type checking
         working-directory: frontend
@@ -51,10 +55,11 @@ jobs:
         ports:
           - 5432:5432
         options: >-
-          --health-cmd pg_isready
+          --health-cmd "pg_isready -h 127.0.0.1 -p 5432 -U test_user -d industria_test"
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
+          --health-start-period 5s
 
     steps:
       - name: Checkout repository
@@ -71,6 +76,12 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r backend/requirements.txt
 
+      - name: Verify PostgreSQL test database connectivity
+        env:
+          DATABASE_URL: postgresql://test_user:test_password@localhost:5432/industria_test
+        run: |
+          python -c "import os, psycopg2; conn = psycopg2.connect(os.environ['DATABASE_URL']); cur = conn.cursor(); cur.execute('SELECT current_user, current_database(), 1'); row = cur.fetchone(); print('Connected:', row); assert row == ('test_user', 'industria_test', 1), row; cur.close(); conn.close()"
+
       - name: Provision authoritative ML model artifacts
         run: python -m ml.src.models.provision_artifacts
 
@@ -78,6 +89,7 @@ jobs:
         env:
           DATABASE_URL: postgresql://test_user:test_password@localhost:5432/industria_test
           SECRET_KEY: ci-environment-test-secret-key-32-chars-minimum!
+          APP_ENV: testing
         run: |
           alembic upgrade head
           alembic check
@@ -86,6 +98,7 @@ jobs:
         env:
           DATABASE_URL: postgresql://test_user:test_password@localhost:5432/industria_test
           SECRET_KEY: ci-environment-test-secret-key-32-chars-minimum!
+          APP_ENV: testing
         run: python -m backend.app.seed
 
       - name: Run pytest test suite
@@ -111,7 +124,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r backend/requirements.txt
+          pip install -r requirements.txt
 
       - name: Provision authoritative ML model artifacts
         run: python -m ml.src.models.provision_artifacts

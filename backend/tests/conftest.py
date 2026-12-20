@@ -3,10 +3,22 @@ Pytest Fixtures for INDUSTRIA AI Backend Tests (PRD v1.2)
 Provides isolated test database, seed data, FastAPI TestClient, and tenant fixtures.
 """
 
+import atexit
 import os
+import shutil
 import tempfile
 import pytest
 from pathlib import Path
+
+# Prevent local .env DATABASE_URL (e.g. cloud/Neon dev DB) from leaking into test engine/lifespan
+# when DATABASE_URL is not explicitly supplied by CI or the caller.
+_explicit_database_url = os.environ.get("DATABASE_URL")
+os.environ.setdefault("APP_ENV", "testing")
+if not _explicit_database_url:
+    _lifespan_db_dir = tempfile.mkdtemp(prefix="industria_test_lifespan_")
+    os.environ["DATABASE_URL"] = f"sqlite:///{os.path.join(_lifespan_db_dir, 'test_lifespan.db')}"
+    atexit.register(lambda: shutil.rmtree(_lifespan_db_dir, ignore_errors=True))
+
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -15,6 +27,11 @@ from backend.app.config import settings
 from backend.app.database import Base, get_db
 from backend.app.seed import seed_database
 from backend.app.main import app
+
+if not _explicit_database_url:
+    # Remove synthetic test default from process env after config/database binding so subprocess
+    # config tests (e.g. production validation checks) inspect clean environment defaults.
+    os.environ.pop("DATABASE_URL", None)
 from backend.app.models.auth import Organisation, User, Plant
 from backend.app.services.auth_service import hash_password, create_access_token
 

@@ -38,6 +38,9 @@ logger = logging.getLogger("industria_ai")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Ensure configured storage directory exists before serving traffic
+    settings.ensure_storage_dir()
+
     # Ensure authoritative Alembic schema migrations are applied/verified before accepting traffic
     ensure_database_schema(engine)
 

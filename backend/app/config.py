@@ -6,7 +6,7 @@ Loads environment settings with strict validation and safe defaults.
 import json
 import os
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 from urllib.parse import urlparse
 
 _DEFAULT_SECRET_KEY = "industria-ai-dev-secret-key-change-in-production-1234567890"
@@ -98,6 +98,28 @@ def validate_cors_origins(origins: List[str], app_env: str) -> None:
             )
 
 
+def resolve_storage_dir(
+    raw_storage: str = "",
+    base_dir: Optional[Path] = None,
+) -> Path:
+    """
+    Resolves STORAGE_DIR from environment configuration.
+    Preserves BASE_DIR / 'storage' when STORAGE_DIR is unset or blank, and resolves
+    relative paths against BASE_DIR so local and Docker runs remain deterministic.
+    """
+    effective_base = (
+        base_dir if base_dir is not None else Path(__file__).resolve().parent.parent.parent
+    )
+    cleaned = (raw_storage or "").strip()
+    if not cleaned:
+        return effective_base / "storage"
+
+    candidate = Path(cleaned).expanduser()
+    if candidate.is_absolute():
+        return candidate
+    return (effective_base / candidate).resolve()
+
+
 class Settings:
     PROJECT_NAME: str = "INDUSTRIA AI"
     API_V1_PREFIX: str = "/api/v1"
@@ -173,10 +195,26 @@ class Settings:
     # Storage (PRD v1.2 §12.3)
     # Keys always follow org/{organisation_id}/datasets/{id}/v{n}/{uuid}.csv
     BASE_DIR: Path = Path(__file__).resolve().parent.parent.parent
-    STORAGE_DIR: Path = BASE_DIR / "storage"
+    STORAGE_DIR: Path = resolve_storage_dir(os.getenv("STORAGE_DIR", ""), base_dir=BASE_DIR)
     MAX_UPLOAD_SIZE_BYTES: int = 50 * 1024 * 1024  # 50 MB
     MAX_CSV_ROWS: int = 500000
     MAX_CSV_COLUMNS: int = int(os.getenv("MAX_CSV_COLUMNS", "200"))
+
+    def __init__(self) -> None:
+        self.STORAGE_DIR = resolve_storage_dir(
+            os.getenv("STORAGE_DIR", ""),
+            base_dir=self.BASE_DIR,
+        )
+
+    def ensure_storage_dir(self) -> Path:
+        """Creates STORAGE_DIR safely if missing and validates that it is a directory."""
+        if self.STORAGE_DIR.exists() and not self.STORAGE_DIR.is_dir():
+            raise RuntimeError(
+                f"CRITICAL CONFIGURATION ERROR: STORAGE_DIR '{self.STORAGE_DIR}' "
+                "exists and is not a directory."
+            )
+        self.STORAGE_DIR.mkdir(parents=True, exist_ok=True)
+        return self.STORAGE_DIR
 
     def get_redacted_database_url(self) -> str:
         """Returns DATABASE_URL with user credentials redacted for safe logging and telemetry."""
@@ -197,6 +235,9 @@ class Settings:
         """
         # Validate CORS origins format in all environments and forbid wildcards in production
         validate_cors_origins(self.CORS_ORIGINS, self.APP_ENV)
+
+        # Validate storage path and ensure local storage directory exists
+        self.ensure_storage_dir()
 
         if self.APP_ENV == "production":
             # 1. Enforce strong, non-default SECRET_KEY (minimum 32 characters)
@@ -240,8 +281,5 @@ class Settings:
 
 settings = Settings()
 
-# Validate configuration on import
+# Validate configuration and ensure configured storage directory exists on import
 settings.validate_configuration()
-
-# Ensure local storage directory exists
-settings.STORAGE_DIR.mkdir(parents=True, exist_ok=True)
