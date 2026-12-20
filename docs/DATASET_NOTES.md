@@ -14,6 +14,20 @@
 | **Dimensions** | 10,000 rows $\times$ 14 columns |
 | **Ingestion Date** | 2026-11-10 |
 
+### Reproducible Local Provisioning Command
+
+To download and SHA-256-verify `ml/datasets/raw/ai4i2020.csv` on Windows 11 or Linux (without re-downloading when a valid local copy already exists):
+
+```bash
+python -m ml.src.data.provision_dataset
+```
+
+To verify the existing local file checksum offline without network fallback:
+
+```bash
+python -m ml.src.data.provision_dataset --verify-only
+```
+
 ---
 
 ## 1. Dataset Overview & Operational Context

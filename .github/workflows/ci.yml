@@ -82,6 +82,15 @@ jobs:
         run: |
           python -c "import os, psycopg2; conn = psycopg2.connect(os.environ['DATABASE_URL']); cur = conn.cursor(); cur.execute('SELECT current_user, current_database(), 1'); row = cur.fetchone(); print('Connected:', row); assert row == ('test_user', 'industria_test', 1), row; cur.close(); conn.close()"
 
+      - name: Restore cached AI4I 2020 dataset
+        uses: actions/cache@v4
+        with:
+          path: ml/datasets/raw/ai4i2020.csv
+          key: ai4i2020-${{ runner.os }}-dc6630cd9b1f0f853922fad78a1b6436570d3f1ec863f1dd5c4340ac56bc8a8e
+
+      - name: Provision and verify AI4I 2020 dataset
+        run: python -m ml.src.data.provision_dataset
+
       - name: Provision authoritative ML model artifacts
         run: python -m ml.src.models.provision_artifacts
 
@@ -125,6 +134,15 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
+
+      - name: Restore cached AI4I 2020 dataset
+        uses: actions/cache@v4
+        with:
+          path: ml/datasets/raw/ai4i2020.csv
+          key: ai4i2020-${{ runner.os }}-dc6630cd9b1f0f853922fad78a1b6436570d3f1ec863f1dd5c4340ac56bc8a8e
+
+      - name: Provision and verify AI4I 2020 dataset
+        run: python -m ml.src.data.provision_dataset
 
       - name: Provision authoritative ML model artifacts
         run: python -m ml.src.models.provision_artifacts

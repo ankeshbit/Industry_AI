@@ -90,6 +90,11 @@ def provision_artifacts(force_retrain: bool = False) -> int:
         print("[Provisioning] All production model artifacts are present, verified, and ready.")
         return 0
 
+    print("[Provisioning] Verifying authoritative AI4I 2020 training dataset...")
+    from ml.src.data.provision_dataset import provision_ai4i_dataset
+
+    provision_ai4i_dataset()
+
     print("[Provisioning] Generating missing production artifacts using authoritative training pipeline...")
     from ml.src.models.train_production_model import train_and_package_production_model
 

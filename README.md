@@ -105,6 +105,11 @@ Activate the virtual environment and install dependencies:
 pip install -r backend/requirements.txt
 ```
 
+Provision and verify the authoritative AI4I 2020 reference dataset (skipped automatically if a valid local copy is already present; works on Windows 11 and Linux):
+```powershell
+python -m ml.src.data.provision_dataset
+```
+
 Run database migrations and seed reference data:
 ```powershell
 alembic upgrade head

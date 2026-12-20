@@ -22,8 +22,8 @@ COPY alembic.ini /app/alembic.ini
 COPY samples /app/samples
 COPY docs /app/docs
 
-# Verify Alembic migration graph and provision production model artifacts during build
-RUN PYTHONPATH=/app alembic heads && python -m ml.src.models.provision_artifacts
+# Verify Alembic migration graph, provision dataset, and build production model artifacts during build
+RUN PYTHONPATH=/app alembic heads && python -m ml.src.data.provision_dataset && python -m ml.src.models.provision_artifacts
 
 # Create dedicated non-root user and group
 RUN groupadd -g 10001 industria && \
